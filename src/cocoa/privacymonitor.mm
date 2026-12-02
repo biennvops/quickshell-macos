@@ -8,6 +8,9 @@
 #import <mach/mach_vm.h>
 #import <libproc.h>
 
+#include <Block.h>
+#include <dispatch/dispatch.h>
+
 #include <qcoreapplication.h>
 #include <qdir.h>
 #include <qfileinfo.h>
@@ -15,9 +18,13 @@
 #include <qjsonobject.h>
 #include <qjsonarray.h>
 #include <qlocalsocket.h>
+#include <qmetaobject.h>
+#include <qpointer.h>
 #include <qprocess.h>
 #include <qstandardpaths.h>
 #include <qtimer.h>
+#include <atomic>
+#include <memory>
 #include <vector>
 #include <set>
 #include <string>
@@ -27,6 +34,7 @@ class PrivacyPrivate;
 }
 
 @interface QsPrivacyObserver : NSObject
+@property (nonatomic, assign) qs::cocoa::Privacy* parentPrivacy;
 @property (nonatomic, assign) qs::cocoa::PrivacyPrivate* parentPrivate;
 @end
 
@@ -61,6 +69,10 @@ static QString resolvePrivacyProbePath() {
 	if (!fromPath.isEmpty()) {
 		return fromPath;
 	}
+	const QString localBin = QDir::homePath() + QStringLiteral("/.local/bin/qs-privacy-probe");
+	if (QFileInfo(localBin).isExecutable()) {
+		return localBin;
+	}
 	return QStringLiteral("qs-privacy-probe");
 }
 
@@ -84,7 +96,11 @@ public:
 	QStringList audioApps;
 
 	QsPrivacyObserver* observer = nil;
+	NSMutableArray<AVCaptureDevice*>* observedCameras = nil;
 	std::vector<AudioDeviceID> monitoredAudioDevices;
+	void* systemDevicesListener = nullptr;
+	void* audioDeviceListener = nullptr;
+	std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
 
 	void checkInitialNativeSuppressed() {
 		QProcess proc;
@@ -103,13 +119,22 @@ public:
 			while (socket->canReadLine()) {
 				QByteArray line = socket->readLine().trimmed();
 				if (!line.isEmpty()) {
-					parseJson(line);
+					parseJson(line, false);
 				}
 			}
 		});
 
 		QObject::connect(socket, &QLocalSocket::connected, q, [this] {
 			reconnectTimer->stop();
+		});
+
+		QObject::connect(socket, &QLocalSocket::disconnected, q, [this] {
+			if (!reconnectTimer->isActive()) {
+				reconnectTimer->start();
+			}
+			checkCameraDevices();
+			checkAudioDevices();
+			checkScreenCapture();
 		});
 
 		QObject::connect(socket, &QLocalSocket::errorOccurred, q, [this](QLocalSocket::LocalSocketError) {
@@ -127,7 +152,7 @@ public:
 		socket->connectToServer(QString::fromUtf8(SOCKET_PATH));
 	}
 
-	void parseJson(const QByteArray& line) {
+	void parseJson(const QByteArray& line, bool fromProbe) {
 		QJsonDocument doc = QJsonDocument::fromJson(line);
 		if (!doc.isObject()) return;
 		QJsonObject obj = doc.object();
@@ -147,20 +172,26 @@ public:
 		if (obj.contains("mic")) {
 			QStringList m = parseList(obj["mic"]);
 			bool ml = !m.isEmpty();
-			if (ml != micLive || m != micApps) {
-				micLive = ml;
-				micApps = m;
-				changed = true;
+			// When refining from an on-demand probe while hardware mic is already active,
+			// only adopt non-empty attributions so we don't clobber live hardware state.
+			if (!fromProbe || ml || !micLive) {
+				if (ml != micLive || m != micApps) {
+					micLive = ml;
+					micApps = m;
+					changed = true;
+				}
 			}
 		}
 
 		if (obj.contains("camera")) {
 			QStringList c = parseList(obj["camera"]);
 			bool cl = !c.isEmpty();
-			if (cl != cameraLive || c != cameraApps) {
-				cameraLive = cl;
-				cameraApps = c;
-				changed = true;
+			if (!fromProbe || cl || !cameraLive) {
+				if (cl != cameraLive || c != cameraApps) {
+					cameraLive = cl;
+					cameraApps = c;
+					changed = true;
+				}
 			}
 		}
 
@@ -365,7 +396,7 @@ public:
 				QByteArray out = probeProcess->readAllStandardOutput();
 				int idx = out.indexOf('{');
 				if (idx >= 0) {
-					parseJson(out.mid(idx));
+					parseJson(out.mid(idx), true);
 					return;
 				}
 			}
@@ -384,12 +415,39 @@ public:
 	void queryPrivacyProbeAsync() {
 		if (!probeProcess) setupProbeProcess();
 		if (probeProcess->state() != QProcess::NotRunning) return;
-		probeProcess->start(resolvePrivacyProbePath(), {});
+		probeProcess->start(resolvePrivacyProbePath(), {QStringLiteral("--systemstatusd-only")});
 	}
 
-	void pollPrivacy() {
-		if (socket && socket->state() == QLocalSocket::ConnectedState) return;
-		queryPrivacyProbeAsync();
+	void observeCamera(AVCaptureDevice* d) {
+		if (d == nil || observer == nil || observedCameras == nil) return;
+		if (![d hasMediaType:AVMediaTypeVideo]) return;
+		if ([observedCameras containsObject:d]) return;
+		[d addObserver:observer forKeyPath:@"inUseByAnotherApplication" options:NSKeyValueObservingOptionNew context:nil];
+		[observedCameras addObject:d];
+	}
+
+	void unobserveCamera(AVCaptureDevice* d) {
+		if (d == nil || observer == nil || observedCameras == nil) return;
+		if (![observedCameras containsObject:d]) return;
+		[d removeObserver:observer forKeyPath:@"inUseByAnotherApplication"];
+		[observedCameras removeObject:d];
+	}
+
+	void syncCameraObservers() {
+		if (observer == nil || observedCameras == nil) return;
+		AVCaptureDeviceDiscoverySession* session = [AVCaptureDeviceDiscoverySession
+		    discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
+		                          mediaType:AVMediaTypeVideo
+		                           position:AVCaptureDevicePositionUnspecified];
+		NSArray<AVCaptureDevice*>* current = session.devices;
+		for (AVCaptureDevice* d in [[observedCameras copy] autorelease]) {
+			if (![current containsObject:d]) {
+				unobserveCamera(d);
+			}
+		}
+		for (AVCaptureDevice* d in current) {
+			observeCamera(d);
+		}
 	}
 
 	void checkCameraDevices() {
@@ -411,6 +469,9 @@ public:
 			cameraLive = anyInUse;
 			if (anyInUse) {
 				cameraApps = resolveActiveCameraApps();
+				// On-demand attribution lookup via systemstatusd when camera goes live;
+				// never polled periodically so CoreAudio/CMIO aren't churned while idle.
+				queryPrivacyProbeAsync();
 			} else {
 				cameraApps.clear();
 			}
@@ -462,6 +523,9 @@ public:
 			micLive = anyRunning;
 			if (anyRunning) {
 				micApps = resolveActiveMicApps();
+				if (micApps == QStringList{"Microphone"}) {
+					queryPrivacyProbeAsync();
+				}
 			} else {
 				micApps.clear();
 			}
@@ -503,70 +567,150 @@ public:
 		}
 	}
 
-	void setupInProcessFallback() {
-		observer = [[QsPrivacyObserver alloc] init];
-		observer.parentPrivate = this;
-
-		// 1. Camera observers
-		AVCaptureDeviceDiscoverySession* session = [AVCaptureDeviceDiscoverySession
-		    discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
-		                          mediaType:AVMediaTypeVideo
-		                           position:AVCaptureDevicePositionUnspecified];
-		for (AVCaptureDevice* d in session.devices) {
-			[d addObserver:observer forKeyPath:@"inUseByAnotherApplication" options:NSKeyValueObservingOptionNew context:nil];
+	void removeAudioDeviceListeners() {
+		if (audioDeviceListener == nullptr) {
+			monitoredAudioDevices.clear();
+			return;
 		}
+		auto block = (AudioObjectPropertyListenerBlock)audioDeviceListener;
+		AudioObjectPropertyAddress classAddr = {
+			.mSelector = kAudioObjectPropertyClass,
+			.mScope = kAudioObjectPropertyScopeGlobal,
+			.mElement = kAudioObjectPropertyElementMain
+		};
+		AudioObjectPropertyAddress runAddr = {
+			.mSelector = kAudioDevicePropertyDeviceIsRunningSomewhere,
+			.mScope = kAudioObjectPropertyScopeGlobal,
+			.mElement = kAudioObjectPropertyElementMain
+		};
+		dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+		for (AudioDeviceID dev : monitoredAudioDevices) {
+			if (AudioObjectHasProperty(dev, &classAddr)) {
+				AudioObjectRemovePropertyListenerBlock(dev, &runAddr, queue, block);
+			}
+		}
+		monitoredAudioDevices.clear();
+	}
 
-		[[NSNotificationCenter defaultCenter] addObserver:observer
-		                                         selector:@selector(cameraConnected:)
-		                                             name:AVCaptureDeviceWasConnectedNotification
-		                                           object:nil];
+	void syncAudioDeviceListeners() {
+		removeAudioDeviceListeners();
+		if (audioDeviceListener == nullptr) return;
 
-		// 2. Microphone observers for all input devices
 		AudioObjectPropertyAddress devsAddr = {
 			.mSelector = kAudioHardwarePropertyDevices,
 			.mScope = kAudioObjectPropertyScopeGlobal,
 			.mElement = kAudioObjectPropertyElementMain
 		};
 		UInt32 size = 0;
-		if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devsAddr, 0, NULL, &size) == noErr && size > 0) {
-			int count = size / sizeof(AudioDeviceID);
-			std::vector<AudioDeviceID> allDevs(count);
-			if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devsAddr, 0, NULL, &size, allDevs.data()) == noErr) {
-				for (AudioDeviceID dev : allDevs) {
-					if (isOwnTapDevice(dev)) continue;
-					AudioObjectPropertyAddress streamAddr = {
-						.mSelector = kAudioDevicePropertyStreams,
-						.mScope = kAudioObjectPropertyScopeInput,
-						.mElement = kAudioObjectPropertyElementMain
-					};
-					UInt32 streamSize = 0;
-					AudioObjectGetPropertyDataSize(dev, &streamAddr, 0, NULL, &streamSize);
-					if (streamSize == 0) continue;
+		if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &devsAddr, 0, NULL, &size) != noErr || size == 0) return;
 
-					AudioObjectPropertyAddress runAddr = {
-						.mSelector = kAudioDevicePropertyDeviceIsRunningSomewhere,
-						.mScope = kAudioObjectPropertyScopeGlobal,
-						.mElement = kAudioObjectPropertyElementMain
-					};
-					AudioObjectAddPropertyListener(dev, &runAddr, fallbackAudioListener, this);
-					monitoredAudioDevices.push_back(dev);
-				}
+		int count = size / sizeof(AudioDeviceID);
+		std::vector<AudioDeviceID> allDevs(count);
+		if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &devsAddr, 0, NULL, &size, allDevs.data()) != noErr) return;
+
+		AudioObjectPropertyAddress runAddr = {
+			.mSelector = kAudioDevicePropertyDeviceIsRunningSomewhere,
+			.mScope = kAudioObjectPropertyScopeGlobal,
+			.mElement = kAudioObjectPropertyElementMain
+		};
+		auto block = (AudioObjectPropertyListenerBlock)audioDeviceListener;
+		dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+
+		for (AudioDeviceID dev : allDevs) {
+			if (isOwnTapDevice(dev)) continue;
+			AudioObjectPropertyAddress streamAddr = {
+				.mSelector = kAudioDevicePropertyStreams,
+				.mScope = kAudioObjectPropertyScopeInput,
+				.mElement = kAudioObjectPropertyElementMain
+			};
+			UInt32 streamSize = 0;
+			AudioObjectGetPropertyDataSize(dev, &streamAddr, 0, NULL, &streamSize);
+			if (streamSize == 0) continue;
+
+			if (AudioObjectAddPropertyListenerBlock(dev, &runAddr, queue, block) == noErr) {
+				monitoredAudioDevices.push_back(dev);
 			}
 		}
+	}
 
-		// Immediate check on startup
-		pollPrivacy();
+	void setupInProcessFallback() {
+		observer = [[QsPrivacyObserver alloc] init];
+		observer.parentPrivacy = q;
+		observer.parentPrivate = this;
+		observedCameras = [[NSMutableArray alloc] init];
 
-		// Safety net polling timer (500 ms)
+		// 1. Camera observers
+		syncCameraObservers();
+
+		[[NSNotificationCenter defaultCenter] addObserver:observer
+		                                         selector:@selector(cameraConnected:)
+		                                             name:AVCaptureDeviceWasConnectedNotification
+		                                           object:nil];
+		[[NSNotificationCenter defaultCenter] addObserver:observer
+		                                         selector:@selector(cameraDisconnected:)
+		                                             name:AVCaptureDeviceWasDisconnectedNotification
+		                                           object:nil];
+
+		// 2. Event-driven microphone observers (updated on device plug/unplug)
+		QPointer<Privacy> qPtr(q);
+		auto aliveFlag = alive;
+		dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+
+		auto devBlock = ^(UInt32, const AudioObjectPropertyAddress*) {
+			QMetaObject::invokeMethod(
+			    QCoreApplication::instance(),
+			    [this, qPtr, aliveFlag]() {
+				    if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
+				    checkAudioDevices();
+			    },
+			    Qt::QueuedConnection
+			);
+		};
+		audioDeviceListener = Block_copy(devBlock);
+
+		auto sysBlock = ^(UInt32, const AudioObjectPropertyAddress*) {
+			QMetaObject::invokeMethod(
+			    QCoreApplication::instance(),
+			    [this, qPtr, aliveFlag]() {
+				    if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
+				    syncAudioDeviceListeners();
+				    checkAudioDevices();
+			    },
+			    Qt::QueuedConnection
+			);
+		};
+		systemDevicesListener = Block_copy(sysBlock);
+
+		AudioObjectPropertyAddress devsAddr = {
+			.mSelector = kAudioHardwarePropertyDevices,
+			.mScope = kAudioObjectPropertyScopeGlobal,
+			.mElement = kAudioObjectPropertyElementMain
+		};
+		AudioObjectAddPropertyListenerBlock(
+		    kAudioObjectSystemObject,
+		    &devsAddr,
+		    queue,
+		    (AudioObjectPropertyListenerBlock)systemDevicesListener
+		);
+		syncAudioDeviceListeners();
+
+		// Immediate in-process check on startup (no periodic subprocess spawning).
+		checkCameraDevices();
+		checkAudioDevices();
+		checkScreenCapture();
+
+		// Screen capture fallback check (in-process NSWorkspace scan only; no CoreAudio/subprocess).
 		pollTimer = new QTimer(q);
-		pollTimer->setInterval(500);
+		pollTimer->setInterval(2000);
 		QObject::connect(pollTimer, &QTimer::timeout, q, [this] {
-			pollPrivacy();
+			checkScreenCapture();
 		});
 		pollTimer->start();
 	}
 
 	void tearDownInProcessFallback() {
+		alive->store(false, std::memory_order_release);
+
 		if (pollTimer) {
 			pollTimer->stop();
 			pollTimer = nullptr;
@@ -579,28 +723,40 @@ public:
 			probeProcess = nullptr;
 		}
 
-		AudioObjectPropertyAddress runAddr = {
-			.mSelector = kAudioDevicePropertyDeviceIsRunningSomewhere,
-			.mScope = kAudioObjectPropertyScopeGlobal,
-			.mElement = kAudioObjectPropertyElementMain
-		};
-		for (AudioDeviceID dev : monitoredAudioDevices) {
-			AudioObjectRemovePropertyListener(dev, &runAddr, fallbackAudioListener, this);
+		dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+		if (systemDevicesListener != nullptr) {
+			AudioObjectPropertyAddress devsAddr = {
+				.mSelector = kAudioHardwarePropertyDevices,
+				.mScope = kAudioObjectPropertyScopeGlobal,
+				.mElement = kAudioObjectPropertyElementMain
+			};
+			auto block = (AudioObjectPropertyListenerBlock)systemDevicesListener;
+			AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &devsAddr, queue, block);
+			Block_release(block);
+			systemDevicesListener = nullptr;
 		}
-		monitoredAudioDevices.clear();
+
+		removeAudioDeviceListeners();
+		if (audioDeviceListener != nullptr) {
+			Block_release((AudioObjectPropertyListenerBlock)audioDeviceListener);
+			audioDeviceListener = nullptr;
+		}
+
+		if (observedCameras != nil) {
+			for (AVCaptureDevice* d in [[observedCameras copy] autorelease]) {
+				unobserveCamera(d);
+			}
+			[observedCameras release];
+			observedCameras = nil;
+		}
 
 		if (observer != nil) {
+			observer.parentPrivacy = nullptr;
+			observer.parentPrivate = nullptr;
 			[[NSNotificationCenter defaultCenter] removeObserver:observer];
+			[observer release];
 			observer = nil;
 		}
-	}
-
-	static OSStatus fallbackAudioListener(AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void* ctx) {
-		auto* self = static_cast<PrivacyPrivate*>(ctx);
-		dispatch_async(dispatch_get_main_queue(), [self] {
-			self->checkAudioDevices();
-		});
-		return noErr;
 	}
 };
 
@@ -610,17 +766,54 @@ public:
 
 - (void)cameraConnected:(NSNotification *)note {
     AVCaptureDevice *d = note.object;
-    if ([d hasMediaType:AVMediaTypeVideo]) {
-        [d addObserver:self forKeyPath:@"inUseByAnotherApplication" options:NSKeyValueObservingOptionNew context:nil];
-    }
+    if (d == nil || ![d hasMediaType:AVMediaTypeVideo]) return;
+    QPointer<qs::cocoa::Privacy> qPtr(self.parentPrivacy);
+    auto *priv = self.parentPrivate;
+    if (!qPtr || priv == nullptr) return;
+    auto aliveFlag = priv->alive;
+    QMetaObject::invokeMethod(
+        QCoreApplication::instance(),
+        [qPtr, priv, aliveFlag]() {
+            if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
+            priv->syncCameraObservers();
+            priv->checkCameraDevices();
+        },
+        Qt::QueuedConnection
+    );
+}
+
+- (void)cameraDisconnected:(NSNotification *)note {
+    AVCaptureDevice *d = note.object;
+    if (d == nil || ![d hasMediaType:AVMediaTypeVideo]) return;
+    QPointer<qs::cocoa::Privacy> qPtr(self.parentPrivacy);
+    auto *priv = self.parentPrivate;
+    if (!qPtr || priv == nullptr) return;
+    auto aliveFlag = priv->alive;
+    QMetaObject::invokeMethod(
+        QCoreApplication::instance(),
+        [qPtr, priv, aliveFlag]() {
+            if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
+            priv->syncCameraObservers();
+            priv->checkCameraDevices();
+        },
+        Qt::QueuedConnection
+    );
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if ([keyPath isEqualToString:@"inUseByAnotherApplication"]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            auto *priv = self.parentPrivate;
-            if (priv) priv->checkCameraDevices();
-        });
+        QPointer<qs::cocoa::Privacy> qPtr(self.parentPrivacy);
+        auto *priv = self.parentPrivate;
+        if (!qPtr || priv == nullptr) return;
+        auto aliveFlag = priv->alive;
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [qPtr, priv, aliveFlag]() {
+                if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
+                priv->checkCameraDevices();
+            },
+            Qt::QueuedConnection
+        );
     }
 }
 

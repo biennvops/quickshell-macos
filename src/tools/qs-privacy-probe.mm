@@ -354,6 +354,7 @@ static bool isAnyCameraRunning() {
 }
 
 int main(int argc, char **argv) {
+    bool systemstatusd_only = false;
     if (argc > 1) {
         if (strcmp(argv[1], "--suppress-native") == 0) {
             return handle_native_dot(true, false);
@@ -361,6 +362,8 @@ int main(int argc, char **argv) {
             return handle_native_dot(false, false);
         } else if (strcmp(argv[1], "--status-native") == 0) {
             return handle_native_dot(false, true);
+        } else if (strcmp(argv[1], "--systemstatusd-only") == 0) {
+            systemstatusd_only = true;
         }
     }
 
@@ -464,7 +467,7 @@ int main(int argc, char **argv) {
         }
 
         // Camera fallback: if hardware camera is active or a known camera app is running and frontmost
-        if (cam_names.empty() && isAnyCameraRunning()) {
+        if (!systemstatusd_only && cam_names.empty() && isAnyCameraRunning()) {
             for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
                 NSString *bid = [app bundleIdentifier];
                 if ([bid isEqualToString:@"com.apple.PhotoBooth"] ||
@@ -479,7 +482,7 @@ int main(int argc, char **argv) {
         }
 
         // Hardware audio fallback if systemstatusd didn't have attribution yet
-        if (mic_names.empty() && isAnyMicRunning()) {
+        if (!systemstatusd_only && mic_names.empty() && isAnyMicRunning()) {
             for (pid_t p : resolveMicPidsViaCoreAudio()) {
                 std::string appName = resolvePid(p);
                 if (!appName.empty() &&
