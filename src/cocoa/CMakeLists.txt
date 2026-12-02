@@ -3,6 +3,7 @@ enable_language(OBJCXX)
 qt_add_library(quickshell-cocoa STATIC
 	nswindow.mm
 	appicon.mm
+	appicons.mm
 	focusgrab.mm
 	filewatch.cpp
 	panel_window.cpp

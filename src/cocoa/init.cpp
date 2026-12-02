@@ -11,9 +11,11 @@
 #include <qtimer.h>
 #include <qwindow.h>
 
+#include "../core/generation.hpp"
 #include "../core/iconimageprovider.hpp"
 #include "../core/plugin.hpp"
 #include "appicon.hpp"
+#include "appicons.hpp"
 #include "nswindow.hpp"
 #include "panel_window.hpp"
 #include "clipboard.hpp" // round2/native-input
@@ -158,7 +160,9 @@ class CocoaPlugin: public QsEnginePlugin {
 
 		// macOS ships no XDG icon theme, so a desktop-entry name never resolves
 		// and every app icon in a bar, dock or overview paints as the missing
-		// texture. Resolve those against LaunchServices instead.
+		// texture. Resolve those against LaunchServices instead, synced with
+		// macOS 26+ icon appearance on startup.
+		qs::cocoa::syncStartupAppIconSpec();
 		IconImageProvider::setFallbackLookup(&qs::cocoa::appIcon);
 
 		// A quickshell process that owns no panels is an ordinary application
@@ -213,6 +217,10 @@ class CocoaPlugin: public QsEnginePlugin {
 		    "Quickshell._CocoaOverlay",
 		    QQmlModuleImportLatest
 		);
+	}
+
+	void constructGeneration(EngineGeneration& generation) override {
+		generation.engine->addImageProvider("appicon", new qs::cocoa::AppIconProvider());
 	}
 };
 
