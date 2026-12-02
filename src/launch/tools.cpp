@@ -47,17 +47,14 @@ bool isExecutableFile(const fs::path& path) {
 }
 
 struct Layout {
-	std::string tools; // <bundle>/Contents/Resources/tools
-	std::string root;  // the checkout the bundle sits in: bin/qs and shims/ live there
+	std::string tools;     // <bundle>/Contents/Resources/tools
+	std::string resources; // <bundle>/Contents/Resources
+	std::string root;      // the checkout the bundle sits in, if any
 };
 
 // From the executable's real path, never argv[0]: the multicall form sets that
 // to the tool's name on purpose. A binary outside a bundle (build/src/quickshell)
-// has no tools and no shims; it still gets the runtime dir below.
-//
-// ponytail: root = the bundle's parent, which is the checkout as long as
-// Quickshell.app is built in place. Moving the app to /Applications means
-// moving shims/ (and a `qs` for PATH) into Contents/Resources first.
+// has no tools and no bundled shims; it still gets the runtime dir below.
 Layout locate() {
 	char exe[PATH_MAX];
 	auto size = static_cast<uint32_t>(sizeof(exe));
@@ -70,7 +67,11 @@ Layout locate() {
 	auto contents = macosDir.parent_path();
 	if (macosDir.filename() != "MacOS" || contents.filename() != "Contents") return {};
 
-	return {.tools = contents / "Resources/tools", .root = contents.parent_path().parent_path()};
+	return {
+	    .tools = contents / "Resources/tools",
+	    .resources = contents / "Resources",
+	    .root = contents.parent_path().parent_path(),
+	};
 }
 
 bool listHas(const char* var, const std::string& entry) {
@@ -155,7 +156,17 @@ std::vector<std::string> listTools(const std::string& dir) {
 
 } // namespace
 
-void dispatch(int argc, char** argv) {
+void dispatch(int& argc, char** argv) {
+	// Strip macOS LaunchServices -psn_0_... argument if present so CLI11 does not reject it.
+	if (argc > 1) {
+		int writeIdx = 1;
+		for (int i = 1; i < argc; i++) {
+			if (strncmp(argv[i], "-psn_", 5) != 0) argv[writeIdx++] = argv[i];
+		}
+		argv[writeIdx] = nullptr;
+		argc = writeIdx;
+	}
+
 	auto layout = locate();
 
 	// The Linux default is /run/user/$UID, which does not exist here; without
@@ -181,16 +192,30 @@ void dispatch(int argc, char** argv) {
 		// tool's own bug. qs-brightness lost the "$(dirname ...)" that locates
 		// qs-ipc, so the OSD never appeared and it fell back to setting brightness
 		// directly -- the key worked, the on-screen display did not.
+		std::error_code ec;
+		auto checkoutBin = layout.root + "/bin";
+		auto bundleBin = layout.resources + "/bin";
+		auto binDir = fs::is_directory(checkoutBin, ec) ? checkoutBin : bundleBin;
 		if (!listHas("PATH", layout.tools)) {
-			prependToList(
-			    "PATH",
-			    layout.tools + ":" + layout.root
-			        + "/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-			);
+			std::string pathPrefix = layout.tools;
+			if (fs::is_directory(binDir, ec)) pathPrefix += ":" + binDir;
+			pathPrefix += ":/opt/homebrew/bin:/usr/local/bin";
+			if (const auto* home = getenv("HOME"); home != nullptr && *home != '\0') {
+				pathPrefix += ":" + std::string(home) + "/.cargo/bin:" + std::string(home) + "/.local/bin";
+			}
+			pathPrefix += ":/usr/bin:/bin:/usr/sbin:/sbin";
+			prependToList("PATH", pathPrefix);
 		}
 
-		auto shims = layout.root + "/shims";
-		if (!listHas("QML2_IMPORT_PATH", shims)) prependToList("QML2_IMPORT_PATH", shims);
+		// Prefer checkout shims/ when running in-tree (preserves live QML edits
+		// without rebuilding); fall back to Contents/Resources/shims when copied
+		// to /Applications or run standalone.
+		auto checkoutShims = layout.root + "/shims";
+		auto bundleShims = layout.resources + "/shims";
+		auto shims = fs::is_directory(checkoutShims, ec) ? checkoutShims : bundleShims;
+		if (fs::is_directory(shims, ec) && !listHas("QML2_IMPORT_PATH", shims)) {
+			prependToList("QML2_IMPORT_PATH", shims);
+		}
 
 		if (argc > 1 && strcmp(argv[1], "--tools") == 0) {
 			for (const auto& name: listTools(layout.tools)) printf("%s\n", name.c_str());

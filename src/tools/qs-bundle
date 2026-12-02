@@ -123,6 +123,27 @@ fi
 mv "$NEW" "$TOOLS"
 rm -rf "$TOOLS.old"
 
+# Bundle shims and a self-contained `qs` launcher so copying Quickshell.app
+# to /Applications works standalone without a checkout beside it.
+SHIMS="$APP/Contents/Resources/shims"
+if [ -d "$ROOT/shims" ]; then
+    NEW_SHIMS="$SHIMS.new"
+    rm -rf "$NEW_SHIMS" "$SHIMS.old"
+    cp -R "$ROOT/shims" "$NEW_SHIMS"
+    [ ! -d "$SHIMS" ] || mv "$SHIMS" "$SHIMS.old"
+    mv "$NEW_SHIMS" "$SHIMS"
+    rm -rf "$SHIMS.old"
+fi
+
+RES_BIN="$APP/Contents/Resources/bin"
+mkdir -p "$RES_BIN"
+cat > "$RES_BIN/qs" <<'QSBIN'
+#!/bin/bash
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$HERE/../../MacOS/quickshell" "$@"
+QSBIN
+chmod +x "$RES_BIN/qs"
+
 # Copying a Mach-O invalidates its signature and the kernel then kills it on
 # exec with no output at all, so this is not optional. Signing the bundle
 # (not the bare binary) seals Info.plist and Resources into the signature,
