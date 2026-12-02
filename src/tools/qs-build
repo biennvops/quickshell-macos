@@ -46,6 +46,8 @@ cmake --build "$BUILD" -j"$(sysctl -n hw.ncpu)"
 # Into Quickshell.app rather than loose in bin/, so TCC keys its grants on a
 # stable bundle id instead of a cdhash that changes every build. The tools and
 # bin/'s symlinks are installed by the same step.
-"$HERE/qs-bundle" "$BUILD/src/quickshell"
+BUNDLE="$ROOT/src/tools/qs-bundle"
+[ -x "$BUNDLE" ] || BUNDLE="$HERE/qs-bundle"
+"$BUNDLE" "$BUILD/src/quickshell"
 
 "$ROOT/bin/qs" --version
