@@ -1,8 +1,9 @@
 #import <Foundation/Foundation.h>
-#import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/CoreAudio.h>
+#import <CoreMediaIO/CoreMediaIO.h>
 #import <AppKit/AppKit.h>
 #import <libproc.h>
+#include <Block.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -27,6 +28,9 @@
 @implementation PrivacyBridge {
     int _listenFd;
     std::vector<int> _clients;
+    std::vector<CMIODeviceID> _monitoredCameraDevices;
+    void *_systemCameraDevicesListener;
+    void *_cameraDeviceListener;
     dispatch_source_t _listenSource;
     dispatch_source_t _timerSource;
     NSString *_lastJson;
@@ -133,45 +137,122 @@
 }
 
 // ===== CAMERA MONITORING =====
-- (void)startCameraMonitoring {
-    AVCaptureDeviceDiscoverySession *session = [AVCaptureDeviceDiscoverySession
-        discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
-                              mediaType:AVMediaTypeVideo
-                               position:AVCaptureDevicePositionUnspecified];
-    for (AVCaptureDevice *d in session.devices) {
-        [d addObserver:self forKeyPath:@"inUseByAnotherApplication" options:NSKeyValueObservingOptionNew context:nil];
+static bool isCameraInputDevice(CMIODeviceID dev) {
+    CMIOObjectPropertyAddress streamAddr = {
+        .mSelector = kCMIODevicePropertyStreams,
+        .mScope = kCMIODevicePropertyScopeInput,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    UInt32 streamSize = 0;
+    return CMIOObjectGetPropertyDataSize(dev, &streamAddr, 0, NULL, &streamSize) == noErr && streamSize > 0;
+}
+
+static std::vector<CMIODeviceID> getCameraDevices() {
+    CMIOObjectPropertyAddress devsAddr = {
+        .mSelector = kCMIOHardwarePropertyDevices,
+        .mScope = kCMIOObjectPropertyScopeGlobal,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (CMIOObjectGetPropertyDataSize(kCMIOObjectSystemObject, &devsAddr, 0, NULL, &size) != noErr || size == 0) {
+        return {};
     }
-    [[NSNotificationCenter defaultCenter] addObserver:self
-                                             selector:@selector(cameraConnected:)
-                                                 name:AVCaptureDeviceWasConnectedNotification
-                                               object:nil];
+    std::vector<CMIODeviceID> allDevs(size / sizeof(CMIODeviceID));
+    UInt32 used = 0;
+    if (CMIOObjectGetPropertyData(kCMIOObjectSystemObject, &devsAddr, 0, NULL, size, &used, allDevs.data()) != noErr) {
+        return {};
+    }
+    allDevs.resize(used / sizeof(CMIODeviceID));
+    return allDevs;
+}
+
+- (void)removeCameraDeviceListeners {
+    if (_cameraDeviceListener == nullptr) {
+        _monitoredCameraDevices.clear();
+        return;
+    }
+    auto block = (CMIOObjectPropertyListenerBlock)_cameraDeviceListener;
+    CMIOObjectPropertyAddress classAddr = {
+        .mSelector = kCMIOObjectPropertyClass,
+        .mScope = kCMIOObjectPropertyScopeGlobal,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    CMIOObjectPropertyAddress runAddr = {
+        .mSelector = kCMIODevicePropertyDeviceIsRunningSomewhere,
+        .mScope = kCMIOObjectPropertyScopeGlobal,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    dispatch_queue_t queue = dispatch_get_main_queue();
+    for (CMIODeviceID dev : _monitoredCameraDevices) {
+        if (CMIOObjectHasProperty(dev, &classAddr)) {
+            CMIOObjectRemovePropertyListenerBlock(dev, &runAddr, queue, block);
+        }
+    }
+    _monitoredCameraDevices.clear();
+}
+
+- (void)syncCameraDeviceListeners {
+    [self removeCameraDeviceListeners];
+    if (_cameraDeviceListener == nullptr) return;
+
+    CMIOObjectPropertyAddress runAddr = {
+        .mSelector = kCMIODevicePropertyDeviceIsRunningSomewhere,
+        .mScope = kCMIOObjectPropertyScopeGlobal,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    auto block = (CMIOObjectPropertyListenerBlock)_cameraDeviceListener;
+    dispatch_queue_t queue = dispatch_get_main_queue();
+
+    for (CMIODeviceID dev : getCameraDevices()) {
+        if (!isCameraInputDevice(dev)) continue;
+        if (CMIOObjectAddPropertyListenerBlock(dev, &runAddr, queue, block) == noErr) {
+            _monitoredCameraDevices.push_back(dev);
+        }
+    }
+}
+
+- (void)startCameraMonitoring {
+    PrivacyBridge *bridge = self;
+    dispatch_queue_t queue = dispatch_get_main_queue();
+
+    auto camDevBlock = ^(UInt32, const CMIOObjectPropertyAddress *) {
+        [bridge updateCameraState];
+    };
+    _cameraDeviceListener = Block_copy(camDevBlock);
+
+    auto camSysBlock = ^(UInt32, const CMIOObjectPropertyAddress *) {
+        [bridge syncCameraDeviceListeners];
+        [bridge updateCameraState];
+    };
+    _systemCameraDevicesListener = Block_copy(camSysBlock);
+
+    CMIOObjectPropertyAddress devsAddr = {
+        .mSelector = kCMIOHardwarePropertyDevices,
+        .mScope = kCMIOObjectPropertyScopeGlobal,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    CMIOObjectAddPropertyListenerBlock(
+        kCMIOObjectSystemObject,
+        &devsAddr,
+        queue,
+        (CMIOObjectPropertyListenerBlock)_systemCameraDevicesListener
+    );
+    [self syncCameraDeviceListeners];
     [self updateCameraState];
 }
 
-- (void)cameraConnected:(NSNotification *)note {
-    AVCaptureDevice *d = note.object;
-    if ([d hasMediaType:AVMediaTypeVideo]) {
-        [d addObserver:self forKeyPath:@"inUseByAnotherApplication" options:NSKeyValueObservingOptionNew context:nil];
-        [self updateCameraState];
-    }
-}
-
-- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
-    if ([keyPath isEqualToString:@"inUseByAnotherApplication"]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self updateCameraState];
-        });
-    }
-}
-
 - (void)updateCameraState {
-    AVCaptureDeviceDiscoverySession *session = [AVCaptureDeviceDiscoverySession
-        discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
-                              mediaType:AVMediaTypeVideo
-                               position:AVCaptureDevicePositionUnspecified];
     BOOL anyActive = NO;
-    for (AVCaptureDevice *d in session.devices) {
-        if ([d isInUseByAnotherApplication]) {
+    CMIOObjectPropertyAddress runAddr = {
+        .mSelector = kCMIODevicePropertyDeviceIsRunningSomewhere,
+        .mScope = kCMIOObjectPropertyScopeGlobal,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    for (CMIODeviceID dev : getCameraDevices()) {
+        if (!isCameraInputDevice(dev)) continue;
+        UInt32 isRunning = 0;
+        UInt32 used = 0;
+        if (CMIOObjectGetPropertyData(dev, &runAddr, 0, NULL, sizeof(isRunning), &used, &isRunning) == noErr && isRunning != 0) {
             anyActive = YES;
             break;
         }
@@ -293,17 +374,25 @@ static bool isOwnTapDevice(AudioDeviceID dev) {
 
 // Helper: resolve active app
 - (NSString *)findActiveAppForCamera {
-    for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+    auto isKnownCameraApp = [](NSRunningApplication *app) {
         NSString *bid = [app bundleIdentifier];
-        if ([bid isEqualToString:@"com.apple.FaceTime"] ||
-            [bid isEqualToString:@"com.apple.PhotoBooth"] ||
-            [bid isEqualToString:@"us.zoom.xos"] ||
-            [bid isEqualToString:@"com.microsoft.teams2"] ||
-            [bid isEqualToString:@"com.google.Chrome"] ||
-            [bid isEqualToString:@"org.mozilla.firefox"]) {
-            if ([app isActive] || ![app isHidden]) {
-                return [app localizedName];
-            }
+        return [bid isEqualToString:@"com.apple.FaceTime"] ||
+               [bid isEqualToString:@"com.apple.PhotoBooth"] ||
+               [bid isEqualToString:@"us.zoom.xos"] ||
+               [bid isEqualToString:@"com.microsoft.teams2"] ||
+               [bid isEqualToString:@"com.google.Chrome"] ||
+               [bid isEqualToString:@"org.mozilla.firefox"] ||
+               [bid isEqualToString:@"com.obsproject.obs-studio"];
+    };
+    NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+    for (NSRunningApplication *app in apps) {
+        if ([app isActive] && isKnownCameraApp(app)) {
+            return [app localizedName];
+        }
+    }
+    for (NSRunningApplication *app in apps) {
+        if (![app isHidden] && isKnownCameraApp(app)) {
+            return [app localizedName];
         }
     }
     NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
@@ -399,6 +488,23 @@ static bool isOwnTapDevice(AudioDeviceID dev) {
 }
 
 - (void)dealloc {
+    dispatch_queue_t queue = dispatch_get_main_queue();
+    if (_systemCameraDevicesListener != nullptr) {
+        CMIOObjectPropertyAddress devsAddr = {
+            .mSelector = kCMIOHardwarePropertyDevices,
+            .mScope = kCMIOObjectPropertyScopeGlobal,
+            .mElement = kCMIOObjectPropertyElementMain
+        };
+        auto block = (CMIOObjectPropertyListenerBlock)_systemCameraDevicesListener;
+        CMIOObjectRemovePropertyListenerBlock(kCMIOObjectSystemObject, &devsAddr, queue, block);
+        Block_release(block);
+        _systemCameraDevicesListener = nullptr;
+    }
+    [self removeCameraDeviceListeners];
+    if (_cameraDeviceListener != nullptr) {
+        Block_release((CMIOObjectPropertyListenerBlock)_cameraDeviceListener);
+        _cameraDeviceListener = nullptr;
+    }
     if (_listenFd >= 0) close(_listenFd);
     for (int fd : _clients) close(fd);
     unlink(SOCKET_PATH);

@@ -98,9 +98,12 @@ for src in "$ROOT/src/tools"/*; do
             if [ ! -e "$probe_out" ] || { [ -w "$probe_out" ] && [ ! -u "$probe_out" ] && [ "$src" -nt "$probe_out" ]; }; then
                 echo "==> clang++ qs-privacy-probe"
                 xcrun clang++ -std=c++17 -O2 "$src" -o "$probe_out" \
-                    -framework Foundation -framework AppKit -framework CoreAudio -framework AVFoundation
+                    -framework Foundation -framework AppKit -framework CoreAudio -framework CoreMediaIO
             elif [ -u "$probe_out" ] && [ "$src" -nt "$probe_out" ]; then
                 echo "qs-bundle: note: setuid $probe_out is older than $name; rebuild and re-chown manually" >&2
+            fi
+            if [ -x "$probe_out" ] && [ -d "$HOME/.local/bin" ]; then
+                ln -sfn "$probe_out" "$HOME/.local/bin/qs-privacy-probe"
             fi ;;
         *)  cp -p "$src" "$NEW/$name" ;;
     esac
@@ -115,7 +118,7 @@ if [ -f "$bridge_src" ]; then
     else
         echo "==> clang++ qs-privacy-bridge"
         xcrun clang++ -std=c++17 -O2 "$bridge_src" -o "$bridge_out" \
-            -framework Foundation -framework AVFoundation -framework CoreAudio -framework AppKit
+            -framework Foundation -framework CoreAudio -framework CoreMediaIO -framework AppKit
     fi
     codesign -f -s "$IDENTITY" "$bridge_out" >/dev/null 2>&1
 fi

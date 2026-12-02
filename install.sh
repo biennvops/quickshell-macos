@@ -41,6 +41,9 @@ cat > "$HOME/.local/bin/qs" <<WRAP
 exec "$ROOT/bin/qs" "\$@"
 WRAP
 chmod +x "$HOME/.local/bin/qs"
+if [ -x "$ROOT/bin/qs-privacy-probe" ]; then
+    ln -sfn "$ROOT/bin/qs-privacy-probe" "$HOME/.local/bin/qs-privacy-probe"
+fi
 command -v qs >/dev/null || echo "  note: ~/.local/bin is not on your PATH"
 
 # The shell configs (~/.config/quickshell/<name>) are darwin-dotfiles' job:

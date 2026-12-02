@@ -1,7 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #import <CoreAudio/CoreAudio.h>
-#import <AVFoundation/AVFoundation.h>
+#import <CoreMediaIO/CoreMediaIO.h>
 #import <mach/mach.h>
 #import <mach/mach_vm.h>
 #import <mach-o/dyld_images.h>
@@ -343,12 +343,39 @@ static std::vector<pid_t> resolveMicPidsViaCoreAudio() {
 }
 
 static bool isAnyCameraRunning() {
-    AVCaptureDeviceDiscoverySession *session = [AVCaptureDeviceDiscoverySession
-        discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
-                              mediaType:AVMediaTypeVideo
-                               position:AVCaptureDevicePositionUnspecified];
-    for (AVCaptureDevice *d in session.devices) {
-        if ([d isInUseByAnotherApplication]) return true;
+    CMIOObjectPropertyAddress devsAddr = {
+        .mSelector = kCMIOHardwarePropertyDevices,
+        .mScope = kCMIOObjectPropertyScopeGlobal,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (CMIOObjectGetPropertyDataSize(kCMIOObjectSystemObject, &devsAddr, 0, NULL, &size) != noErr || size == 0) return false;
+
+    std::vector<CMIODeviceID> allDevs(size / sizeof(CMIODeviceID));
+    UInt32 used = 0;
+    if (CMIOObjectGetPropertyData(kCMIOObjectSystemObject, &devsAddr, 0, NULL, size, &used, allDevs.data()) != noErr) return false;
+    allDevs.resize(used / sizeof(CMIODeviceID));
+
+    CMIOObjectPropertyAddress streamAddr = {
+        .mSelector = kCMIODevicePropertyStreams,
+        .mScope = kCMIODevicePropertyScopeInput,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+    CMIOObjectPropertyAddress runAddr = {
+        .mSelector = kCMIODevicePropertyDeviceIsRunningSomewhere,
+        .mScope = kCMIOObjectPropertyScopeGlobal,
+        .mElement = kCMIOObjectPropertyElementMain
+    };
+
+    for (CMIODeviceID dev : allDevs) {
+        UInt32 streamSize = 0;
+        if (CMIOObjectGetPropertyDataSize(dev, &streamAddr, 0, NULL, &streamSize) != noErr || streamSize == 0) continue;
+
+        UInt32 isRunning = 0;
+        UInt32 runUsed = 0;
+        if (CMIOObjectGetPropertyData(dev, &runAddr, 0, NULL, sizeof(isRunning), &runUsed, &isRunning) == noErr && isRunning != 0) {
+            return true;
+        }
     }
     return false;
 }

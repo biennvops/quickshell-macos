@@ -44,7 +44,7 @@ set_source_files_properties(audiotap.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_link_libraries(quickshell-cocoa PRIVATE Qt::Quick
 	"-framework AppKit" "-framework QuartzCore" "-framework CoreAudio" "-framework AudioToolbox"
 	"-framework CoreLocation" "-framework IOKit" "-framework CoreGraphics" "-framework Carbon"
-	"-framework ApplicationServices" "-framework ColorSync" "-framework AVFoundation"
+	"-framework ApplicationServices" "-framework ColorSync" "-framework CoreMediaIO"
 	"-framework Accelerate")
 target_link_libraries(quickshell-cocoa-init PRIVATE Qt::Quick Qt::Qml "-framework AppKit")
 

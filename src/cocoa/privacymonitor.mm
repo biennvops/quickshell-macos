@@ -1,8 +1,8 @@
 #include "privacymonitor.hpp"
 
 #import <Foundation/Foundation.h>
-#import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/CoreAudio.h>
+#import <CoreMediaIO/CoreMediaIO.h>
 #import <AppKit/AppKit.h>
 #import <mach/mach.h>
 #import <mach/mach_vm.h>
@@ -28,15 +28,6 @@
 #include <vector>
 #include <set>
 #include <string>
-
-namespace qs::cocoa {
-class PrivacyPrivate;
-}
-
-@interface QsPrivacyObserver : NSObject
-@property (nonatomic, assign) qs::cocoa::Privacy* parentPrivacy;
-@property (nonatomic, assign) qs::cocoa::PrivacyPrivate* parentPrivate;
-@end
 
 namespace qs::cocoa {
 
@@ -73,6 +64,10 @@ static QString resolvePrivacyProbePath() {
 	if (QFileInfo(localBin).isExecutable()) {
 		return localBin;
 	}
+	const QString usrLocalBin = QStringLiteral("/usr/local/bin/qs-privacy-probe");
+	if (QFileInfo(usrLocalBin).isExecutable()) {
+		return usrLocalBin;
+	}
 	return QStringLiteral("qs-privacy-probe");
 }
 
@@ -95,8 +90,9 @@ public:
 	QStringList screenApps;
 	QStringList audioApps;
 
-	QsPrivacyObserver* observer = nil;
-	NSMutableArray<AVCaptureDevice*>* observedCameras = nil;
+	std::vector<CMIODeviceID> monitoredCameraDevices;
+	void* systemCameraDevicesListener = nullptr;
+	void* cameraDeviceListener = nullptr;
 	std::vector<AudioDeviceID> monitoredAudioDevices;
 	void* systemDevicesListener = nullptr;
 	void* audioDeviceListener = nullptr;
@@ -173,25 +169,32 @@ public:
 			QStringList m = parseList(obj["mic"]);
 			bool ml = !m.isEmpty();
 			// When refining from an on-demand probe while hardware mic is already active,
-			// only adopt non-empty attributions so we don't clobber live hardware state.
-			if (!fromProbe || ml || !micLive) {
+			// only adopt non-empty attributions so we don't clobber live hardware state
+			// or resurrect a sensor that stopped before the probe exited.
+			if (!fromProbe) {
 				if (ml != micLive || m != micApps) {
 					micLive = ml;
 					micApps = m;
 					changed = true;
 				}
+			} else if (micLive && ml && m != micApps) {
+				micApps = m;
+				changed = true;
 			}
 		}
 
 		if (obj.contains("camera")) {
 			QStringList c = parseList(obj["camera"]);
 			bool cl = !c.isEmpty();
-			if (!fromProbe || cl || !cameraLive) {
+			if (!fromProbe) {
 				if (cl != cameraLive || c != cameraApps) {
 					cameraLive = cl;
 					cameraApps = c;
 					changed = true;
 				}
+			} else if (cameraLive && cl && c != cameraApps) {
+				cameraApps = c;
+				changed = true;
 			}
 		}
 
@@ -366,19 +369,27 @@ public:
 	}
 
 	QStringList resolveActiveCameraApps() {
-		// Identify running camera applications
-		for (NSRunningApplication* app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+		auto isKnownCameraApp = [](NSRunningApplication* app) {
 			NSString* bid = [app bundleIdentifier];
-			if ([bid isEqualToString:@"com.apple.FaceTime"] ||
-			    [bid isEqualToString:@"com.apple.PhotoBooth"] ||
-			    [bid isEqualToString:@"us.zoom.xos"] ||
-			    [bid isEqualToString:@"com.microsoft.teams2"] ||
-			    [bid isEqualToString:@"com.google.Chrome"] ||
-			    [bid isEqualToString:@"org.mozilla.firefox"] ||
-			    [bid isEqualToString:@"com.obsproject.obs-studio"]) {
-				if (!app.isHidden) {
-					return QStringList{QString::fromNSString(app.localizedName)};
-				}
+			return [bid isEqualToString:@"com.apple.FaceTime"] ||
+			       [bid isEqualToString:@"com.apple.PhotoBooth"] ||
+			       [bid isEqualToString:@"us.zoom.xos"] ||
+			       [bid isEqualToString:@"com.microsoft.teams2"] ||
+			       [bid isEqualToString:@"com.google.Chrome"] ||
+			       [bid isEqualToString:@"org.mozilla.firefox"] ||
+			       [bid isEqualToString:@"com.obsproject.obs-studio"];
+		};
+
+		NSArray<NSRunningApplication*>* apps = [[NSWorkspace sharedWorkspace] runningApplications];
+		// Prefer the active known camera app so a background browser doesn't shadow Photo Booth / FaceTime.
+		for (NSRunningApplication* app in apps) {
+			if ([app isActive] && isKnownCameraApp(app)) {
+				return QStringList{QString::fromNSString(app.localizedName)};
+			}
+		}
+		for (NSRunningApplication* app in apps) {
+			if (!app.isHidden && isKnownCameraApp(app)) {
+				return QStringList{QString::fromNSString(app.localizedName)};
 			}
 		}
 		NSRunningApplication* front = [[NSWorkspace sharedWorkspace] frontmostApplication];
@@ -418,48 +429,94 @@ public:
 		probeProcess->start(resolvePrivacyProbePath(), {QStringLiteral("--systemstatusd-only")});
 	}
 
-	void observeCamera(AVCaptureDevice* d) {
-		if (d == nil || observer == nil || observedCameras == nil) return;
-		if (![d hasMediaType:AVMediaTypeVideo]) return;
-		if ([observedCameras containsObject:d]) return;
-		[d addObserver:observer forKeyPath:@"inUseByAnotherApplication" options:NSKeyValueObservingOptionNew context:nil];
-		[observedCameras addObject:d];
+	static bool isCameraInputDevice(CMIODeviceID dev) {
+		CMIOObjectPropertyAddress streamAddr = {
+			.mSelector = kCMIODevicePropertyStreams,
+			.mScope = kCMIODevicePropertyScopeInput,
+			.mElement = kCMIOObjectPropertyElementMain
+		};
+		UInt32 streamSize = 0;
+		return CMIOObjectGetPropertyDataSize(dev, &streamAddr, 0, nullptr, &streamSize) == noErr && streamSize > 0;
 	}
 
-	void unobserveCamera(AVCaptureDevice* d) {
-		if (d == nil || observer == nil || observedCameras == nil) return;
-		if (![observedCameras containsObject:d]) return;
-		[d removeObserver:observer forKeyPath:@"inUseByAnotherApplication"];
-		[observedCameras removeObject:d];
+	static std::vector<CMIODeviceID> getCameraDevices() {
+		CMIOObjectPropertyAddress devsAddr = {
+			.mSelector = kCMIOHardwarePropertyDevices,
+			.mScope = kCMIOObjectPropertyScopeGlobal,
+			.mElement = kCMIOObjectPropertyElementMain
+		};
+		UInt32 size = 0;
+		if (CMIOObjectGetPropertyDataSize(kCMIOObjectSystemObject, &devsAddr, 0, nullptr, &size) != noErr || size == 0) {
+			return {};
+		}
+		std::vector<CMIODeviceID> allDevs(size / sizeof(CMIODeviceID));
+		UInt32 used = 0;
+		if (CMIOObjectGetPropertyData(kCMIOObjectSystemObject, &devsAddr, 0, nullptr, size, &used, allDevs.data()) != noErr) {
+			return {};
+		}
+		allDevs.resize(used / sizeof(CMIODeviceID));
+		return allDevs;
 	}
 
-	void syncCameraObservers() {
-		if (observer == nil || observedCameras == nil) return;
-		AVCaptureDeviceDiscoverySession* session = [AVCaptureDeviceDiscoverySession
-		    discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
-		                          mediaType:AVMediaTypeVideo
-		                           position:AVCaptureDevicePositionUnspecified];
-		NSArray<AVCaptureDevice*>* current = session.devices;
-		for (AVCaptureDevice* d in [[observedCameras copy] autorelease]) {
-			if (![current containsObject:d]) {
-				unobserveCamera(d);
+	void removeCameraDeviceListeners() {
+		if (cameraDeviceListener == nullptr) {
+			monitoredCameraDevices.clear();
+			return;
+		}
+		auto block = (CMIOObjectPropertyListenerBlock)cameraDeviceListener;
+		CMIOObjectPropertyAddress classAddr = {
+			.mSelector = kCMIOObjectPropertyClass,
+			.mScope = kCMIOObjectPropertyScopeGlobal,
+			.mElement = kCMIOObjectPropertyElementMain
+		};
+		CMIOObjectPropertyAddress runAddr = {
+			.mSelector = kCMIODevicePropertyDeviceIsRunningSomewhere,
+			.mScope = kCMIOObjectPropertyScopeGlobal,
+			.mElement = kCMIOObjectPropertyElementMain
+		};
+		dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+		for (CMIODeviceID dev : monitoredCameraDevices) {
+			if (CMIOObjectHasProperty(dev, &classAddr)) {
+				CMIOObjectRemovePropertyListenerBlock(dev, &runAddr, queue, block);
 			}
 		}
-		for (AVCaptureDevice* d in current) {
-			observeCamera(d);
+		monitoredCameraDevices.clear();
+	}
+
+	void syncCameraDeviceListeners() {
+		removeCameraDeviceListeners();
+		if (cameraDeviceListener == nullptr) return;
+
+		CMIOObjectPropertyAddress runAddr = {
+			.mSelector = kCMIODevicePropertyDeviceIsRunningSomewhere,
+			.mScope = kCMIOObjectPropertyScopeGlobal,
+			.mElement = kCMIOObjectPropertyElementMain
+		};
+		auto block = (CMIOObjectPropertyListenerBlock)cameraDeviceListener;
+		dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+
+		for (CMIODeviceID dev : getCameraDevices()) {
+			if (!isCameraInputDevice(dev)) continue;
+			if (CMIOObjectAddPropertyListenerBlock(dev, &runAddr, queue, block) == noErr) {
+				monitoredCameraDevices.push_back(dev);
+			}
 		}
 	}
 
 	void checkCameraDevices() {
 		if (socket && socket->state() == QLocalSocket::ConnectedState) return;
 
-		AVCaptureDeviceDiscoverySession* session = [AVCaptureDeviceDiscoverySession
-		    discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
-		                          mediaType:AVMediaTypeVideo
-		                           position:AVCaptureDevicePositionUnspecified];
 		bool anyInUse = false;
-		for (AVCaptureDevice* d in session.devices) {
-			if ([d isInUseByAnotherApplication]) {
+		CMIOObjectPropertyAddress runAddr = {
+			.mSelector = kCMIODevicePropertyDeviceIsRunningSomewhere,
+			.mScope = kCMIOObjectPropertyScopeGlobal,
+			.mElement = kCMIOObjectPropertyElementMain
+		};
+		for (CMIODeviceID dev : getCameraDevices()) {
+			if (!isCameraInputDevice(dev)) continue;
+			UInt32 isRunning = 0;
+			UInt32 used = 0;
+			if (CMIOObjectGetPropertyData(dev, &runAddr, 0, nullptr, sizeof(isRunning), &used, &isRunning) == noErr && isRunning != 0) {
 				anyInUse = true;
 				break;
 			}
@@ -634,28 +691,50 @@ public:
 	}
 
 	void setupInProcessFallback() {
-		observer = [[QsPrivacyObserver alloc] init];
-		observer.parentPrivacy = q;
-		observer.parentPrivate = this;
-		observedCameras = [[NSMutableArray alloc] init];
-
-		// 1. Camera observers
-		syncCameraObservers();
-
-		[[NSNotificationCenter defaultCenter] addObserver:observer
-		                                         selector:@selector(cameraConnected:)
-		                                             name:AVCaptureDeviceWasConnectedNotification
-		                                           object:nil];
-		[[NSNotificationCenter defaultCenter] addObserver:observer
-		                                         selector:@selector(cameraDisconnected:)
-		                                             name:AVCaptureDeviceWasDisconnectedNotification
-		                                           object:nil];
-
-		// 2. Event-driven microphone observers (updated on device plug/unplug)
 		QPointer<Privacy> qPtr(q);
 		auto aliveFlag = alive;
 		dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
 
+		// 1. Event-driven camera observers via CoreMediaIO (updated on device plug/unplug)
+		auto camDevBlock = ^(UInt32, const CMIOObjectPropertyAddress*) {
+			QMetaObject::invokeMethod(
+			    QCoreApplication::instance(),
+			    [this, qPtr, aliveFlag]() {
+				    if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
+				    checkCameraDevices();
+			    },
+			    Qt::QueuedConnection
+			);
+		};
+		cameraDeviceListener = Block_copy(camDevBlock);
+
+		auto camSysBlock = ^(UInt32, const CMIOObjectPropertyAddress*) {
+			QMetaObject::invokeMethod(
+			    QCoreApplication::instance(),
+			    [this, qPtr, aliveFlag]() {
+				    if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
+				    syncCameraDeviceListeners();
+				    checkCameraDevices();
+			    },
+			    Qt::QueuedConnection
+			);
+		};
+		systemCameraDevicesListener = Block_copy(camSysBlock);
+
+		CMIOObjectPropertyAddress cmioDevsAddr = {
+			.mSelector = kCMIOHardwarePropertyDevices,
+			.mScope = kCMIOObjectPropertyScopeGlobal,
+			.mElement = kCMIOObjectPropertyElementMain
+		};
+		CMIOObjectAddPropertyListenerBlock(
+		    kCMIOObjectSystemObject,
+		    &cmioDevsAddr,
+		    queue,
+		    (CMIOObjectPropertyListenerBlock)systemCameraDevicesListener
+		);
+		syncCameraDeviceListeners();
+
+		// 2. Event-driven microphone observers (updated on device plug/unplug)
 		auto devBlock = ^(UInt32, const AudioObjectPropertyAddress*) {
 			QMetaObject::invokeMethod(
 			    QCoreApplication::instance(),
@@ -724,6 +803,24 @@ public:
 		}
 
 		dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+		if (systemCameraDevicesListener != nullptr) {
+			CMIOObjectPropertyAddress cmioDevsAddr = {
+				.mSelector = kCMIOHardwarePropertyDevices,
+				.mScope = kCMIOObjectPropertyScopeGlobal,
+				.mElement = kCMIOObjectPropertyElementMain
+			};
+			auto block = (CMIOObjectPropertyListenerBlock)systemCameraDevicesListener;
+			CMIOObjectRemovePropertyListenerBlock(kCMIOObjectSystemObject, &cmioDevsAddr, queue, block);
+			Block_release(block);
+			systemCameraDevicesListener = nullptr;
+		}
+
+		removeCameraDeviceListeners();
+		if (cameraDeviceListener != nullptr) {
+			Block_release((CMIOObjectPropertyListenerBlock)cameraDeviceListener);
+			cameraDeviceListener = nullptr;
+		}
+
 		if (systemDevicesListener != nullptr) {
 			AudioObjectPropertyAddress devsAddr = {
 				.mSelector = kAudioHardwarePropertyDevices,
@@ -741,85 +838,8 @@ public:
 			Block_release((AudioObjectPropertyListenerBlock)audioDeviceListener);
 			audioDeviceListener = nullptr;
 		}
-
-		if (observedCameras != nil) {
-			for (AVCaptureDevice* d in [[observedCameras copy] autorelease]) {
-				unobserveCamera(d);
-			}
-			[observedCameras release];
-			observedCameras = nil;
-		}
-
-		if (observer != nil) {
-			observer.parentPrivacy = nullptr;
-			observer.parentPrivate = nullptr;
-			[[NSNotificationCenter defaultCenter] removeObserver:observer];
-			[observer release];
-			observer = nil;
-		}
 	}
 };
-
-} // namespace qs::cocoa
-
-@implementation QsPrivacyObserver
-
-- (void)cameraConnected:(NSNotification *)note {
-    AVCaptureDevice *d = note.object;
-    if (d == nil || ![d hasMediaType:AVMediaTypeVideo]) return;
-    QPointer<qs::cocoa::Privacy> qPtr(self.parentPrivacy);
-    auto *priv = self.parentPrivate;
-    if (!qPtr || priv == nullptr) return;
-    auto aliveFlag = priv->alive;
-    QMetaObject::invokeMethod(
-        QCoreApplication::instance(),
-        [qPtr, priv, aliveFlag]() {
-            if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
-            priv->syncCameraObservers();
-            priv->checkCameraDevices();
-        },
-        Qt::QueuedConnection
-    );
-}
-
-- (void)cameraDisconnected:(NSNotification *)note {
-    AVCaptureDevice *d = note.object;
-    if (d == nil || ![d hasMediaType:AVMediaTypeVideo]) return;
-    QPointer<qs::cocoa::Privacy> qPtr(self.parentPrivacy);
-    auto *priv = self.parentPrivate;
-    if (!qPtr || priv == nullptr) return;
-    auto aliveFlag = priv->alive;
-    QMetaObject::invokeMethod(
-        QCoreApplication::instance(),
-        [qPtr, priv, aliveFlag]() {
-            if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
-            priv->syncCameraObservers();
-            priv->checkCameraDevices();
-        },
-        Qt::QueuedConnection
-    );
-}
-
-- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
-    if ([keyPath isEqualToString:@"inUseByAnotherApplication"]) {
-        QPointer<qs::cocoa::Privacy> qPtr(self.parentPrivacy);
-        auto *priv = self.parentPrivate;
-        if (!qPtr || priv == nullptr) return;
-        auto aliveFlag = priv->alive;
-        QMetaObject::invokeMethod(
-            QCoreApplication::instance(),
-            [qPtr, priv, aliveFlag]() {
-                if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
-                priv->checkCameraDevices();
-            },
-            Qt::QueuedConnection
-        );
-    }
-}
-
-@end
-
-namespace qs::cocoa {
 
 Privacy::Privacy(QObject* parent)
     : QObject(parent), d(new PrivacyPrivate) {
