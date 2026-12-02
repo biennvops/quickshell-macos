@@ -7,12 +7,30 @@
 #include <qcoreapplication.h>
 #include <qlogging.h>
 #include <qmetaobject.h>
+#include <qpointer.h>
 
 namespace qs::cocoa {
 
 namespace {
 
 MediaKeys* sInstance = nullptr;
+
+bool shouldIntercept(const MediaKeys* mk, int keyCode) {
+	if (mk == nullptr || !mk->enabled()) return false;
+	switch (keyCode) {
+	case NX_KEYTYPE_SOUND_UP:
+	case NX_KEYTYPE_SOUND_DOWN:
+	case NX_KEYTYPE_MUTE: return mk->interceptVolume();
+	case NX_KEYTYPE_BRIGHTNESS_UP:
+	case NX_KEYTYPE_BRIGHTNESS_DOWN: return mk->interceptBrightness();
+	case NX_KEYTYPE_PLAY:
+	case NX_KEYTYPE_NEXT:
+	case NX_KEYTYPE_PREVIOUS:
+	case NX_KEYTYPE_FAST:
+	case NX_KEYTYPE_REWIND: return mk->interceptMedia();
+	default: return false;
+	}
+}
 
 CGEventRef eventTapCallback(
     CGEventTapProxy /*proxy*/,
@@ -21,9 +39,6 @@ CGEventRef eventTapCallback(
     void* /*refcon*/
 ) {
 	if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-		if (sInstance != nullptr && sInstance->handleMediaKey(0, 0, false)) {
-			// handled or dummy
-		}
 		if (sInstance != nullptr) {
 			sInstance->startTap();
 		}
@@ -39,8 +54,18 @@ CGEventRef eventTapCallback(
 			const int keyState = (keyFlags & 0xFF00) >> 8; // 0x0A down, 0x0B up
 			const bool repeat = (keyFlags & 0x1) != 0;
 
-			if (sInstance != nullptr && sInstance->handleMediaKey(keyCode, keyState, repeat)) {
-				// Event swallowed: prevents macOS from showing native HUD/bezel
+			if (shouldIntercept(sInstance, keyCode)) {
+				if (keyState == 0x0A) {
+					QPointer<MediaKeys> self(sInstance);
+					QMetaObject::invokeMethod(
+					    sInstance,
+					    [self, keyCode, keyState, repeat]() {
+						    if (self) self->handleMediaKey(keyCode, keyState, repeat);
+					    },
+					    Qt::QueuedConnection
+					);
+				}
+				// Event swallowed immediately so QML/CoreAudio work never stalls CGEventTap.
 				return nullptr;
 			}
 		}

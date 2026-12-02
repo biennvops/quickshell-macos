@@ -247,12 +247,26 @@ unsigned classify(UInt32 count, const AudioObjectPropertyAddress* addresses) {
 	return what;
 }
 
-// Every registration uses the wildcard address, so removal does too.
-const AudioObjectPropertyAddress WILDCARD = {
-    kAudioObjectPropertySelectorWildcard,
-    kAudioObjectPropertyScopeWildcard,
-    kAudioObjectPropertyElementWildcard,
+const AudioObjectPropertyAddress SYSTEM_ADDRS[] = {
+    address(kAudioHardwarePropertyDevices),
+    address(kAudioHardwarePropertyDefaultOutputDevice),
+    address(kAudioHardwarePropertyDefaultInputDevice),
 };
+
+const AudioObjectPropertyAddress DEVICE_ADDRS[] = {
+    address(kAudioObjectPropertyName, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard),
+    address(kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard),
+    address(kAudioDevicePropertyVolumeScalar, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard),
+    address(kAudioDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard),
+    address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard),
+    address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard),
+    address(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard),
+    address(kAudioDevicePropertyStreams, kAudioObjectPropertyScopeWildcard, kAudioObjectPropertyElementWildcard),
+};
+
+bool isOwnTapDevice(AudioObjectID id) {
+	return getString(id, kAudioDevicePropertyDeviceUID).startsWith(QStringLiteral("org.quickshell."));
+}
 
 } // namespace
 
@@ -273,7 +287,11 @@ CoreAudioDevice::CoreAudioDevice(quint32 id, QObject* parent): QObject(parent), 
 CoreAudioDevice::~CoreAudioDevice() {
 	if (this->mListener == nullptr) return;
 	auto block = (AudioObjectPropertyListenerBlock) this->mListener;
-	AudioObjectRemovePropertyListenerBlock(this->mId, &WILDCARD, listenerQueue(), block);
+	if (has(this->mId, address(kAudioObjectPropertyClass))) {
+		for (const auto& addr: DEVICE_ADDRS) {
+			AudioObjectRemovePropertyListenerBlock(this->mId, &addr, listenerQueue(), block);
+		}
+	}
 	Block_release(block);
 	this->mListener = nullptr;
 }
@@ -392,7 +410,9 @@ CoreAudio::CoreAudio(QObject* parent): QObject(parent) {
 
 	auto copy = Block_copy(block);
 	this->mSystemListener = copy;
-	AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &WILDCARD, listenerQueue(), copy);
+	for (const auto& addr: SYSTEM_ADDRS) {
+		AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &addr, listenerQueue(), copy);
+	}
 
 	this->refreshDevices();
 	this->refreshDefaults();
@@ -401,7 +421,9 @@ CoreAudio::CoreAudio(QObject* parent): QObject(parent) {
 CoreAudio::~CoreAudio() {
 	if (this->mSystemListener != nullptr) {
 		auto block = (AudioObjectPropertyListenerBlock) this->mSystemListener;
-		AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &WILDCARD, listenerQueue(), block);
+		for (const auto& addr: SYSTEM_ADDRS) {
+			AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &addr, listenerQueue(), block);
+		}
 		Block_release(block);
 		this->mSystemListener = nullptr;
 	}
@@ -431,7 +453,9 @@ CoreAudioDevice* CoreAudio::attach(quint32 id) {
 
 	auto copy = Block_copy(block);
 	device->mListener = copy;
-	AudioObjectAddPropertyListenerBlock(id, &WILDCARD, listenerQueue(), copy);
+	for (const auto& addr: DEVICE_ADDRS) {
+		AudioObjectAddPropertyListenerBlock(id, &addr, listenerQueue(), copy);
+	}
 
 	return device;
 }
@@ -464,6 +488,7 @@ void CoreAudio::refreshDevices() {
 	for (auto id: ids) {
 		auto* device = this->mDevices.value(id, nullptr);
 		if (device == nullptr) {
+			if (isOwnTapDevice(id)) continue;
 			device = this->attach(id);
 			changed = true;
 		}

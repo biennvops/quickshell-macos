@@ -753,17 +753,23 @@ struct AudioTap::Impl {
 			return s / static_cast<float>(channels);
 		};
 
+		const size_t cap = self->rtScratch.size();
+		if (cap == 0) return noErr;
+
 		if (std::abs(inRate - kSampleRate) < 1.0) {
-			if (self->rtScratch.size() < nFrames) self->rtScratch.resize(nFrames);
-			for (UInt32 i = 0; i < nFrames; ++i) self->rtScratch[i] = readMono(i);
-			self->ring.push(self->rtScratch.data(), nFrames);
+			UInt32 offset = 0;
+			while (offset < nFrames) {
+				const size_t chunk = std::min<size_t>(nFrames - offset, cap);
+				for (size_t i = 0; i < chunk; ++i) self->rtScratch[i] = readMono(offset + static_cast<UInt32>(i));
+				self->ring.push(self->rtScratch.data(), chunk);
+				offset += static_cast<UInt32>(chunk);
+			}
 			return noErr;
 		}
 
 		// Resample inRate -> 44100 Hz via linear interpolation
 		const double step = inRate / static_cast<double>(kSampleRate);
-		const size_t maxOut = static_cast<size_t>(std::ceil(static_cast<double>(nFrames) / step)) + 4;
-		if (self->rtScratch.size() < maxOut) self->rtScratch.resize(maxOut);
+		const size_t maxOut = std::min(cap, static_cast<size_t>(std::ceil(static_cast<double>(nFrames) / step)) + 4);
 
 		size_t outCount = 0;
 		double pos = self->resamplePhase;
@@ -807,6 +813,8 @@ struct AudioTap::Impl {
 			this->last24.fill(0.0);
 			this->last50Zero = true;
 			this->last24Zero = true;
+			constexpr size_t kRtScratchCap = 16384;
+			if (this->rtScratch.size() < kRtScratchCap) this->rtScratch.assign(kRtScratchCap, 0.0F);
 
 			CATapDescription* desc = [[CATapDescription alloc] initMonoGlobalTapButExcludeProcesses:@[]];
 			desc.name = @"Quickshell Audio Tap";
@@ -876,8 +884,9 @@ struct AudioTap::Impl {
 			}
 			this->tapAsbd = asbd;
 
-			// Request a low IO buffer size (~5.3 ms @ 48 kHz) so 120 Hz hops arrive smoothly.
-			UInt32 desiredBufFrames = 256;
+			// Match standard HAL buffer size (~10.7 ms @ 48 kHz) so we don't force
+			// a tighter 256-frame cycle budget on CoreAudio's graph.
+			UInt32 desiredBufFrames = 512;
 			AudioObjectPropertyAddress bufAddr {
 			    kAudioDevicePropertyBufferFrameSize,
 			    kAudioObjectPropertyScopeGlobal,
@@ -933,6 +942,9 @@ struct AudioTap::Impl {
 		if (this->dspTimer != nullptr) {
 			dispatch_source_cancel(this->dspTimer);
 			this->dspTimer = nullptr;
+		}
+		if (this->dspQueue != nullptr) {
+			dispatch_sync(this->dspQueue, ^{});
 		}
 
 		if (this->aggDeviceID != kAudioObjectUnknown && this->ioProcID != nullptr) {
