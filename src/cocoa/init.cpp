@@ -11,11 +11,13 @@
 #include <qtimer.h>
 #include <qwindow.h>
 
+#include "../core/desktopentry.hpp"
 #include "../core/generation.hpp"
 #include "../core/iconimageprovider.hpp"
 #include "../core/plugin.hpp"
 #include "appicon.hpp"
 #include "appicons.hpp"
+#include "appindex.hpp"
 #include "nswindow.hpp"
 #include "panel_window.hpp"
 #include "clipboard.hpp" // round2/native-input
@@ -164,6 +166,8 @@ class CocoaPlugin: public QsEnginePlugin {
 		// macOS 26+ icon appearance on startup.
 		qs::cocoa::syncStartupAppIconSpec();
 		IconImageProvider::setFallbackLookup(&qs::cocoa::appIcon);
+		DesktopEntryManager::setNativeAppProvider(&qs::cocoa::collectLaunchServicesApps);
+		qs::cocoa::startAppIndexObserver();
 
 		// A quickshell process that owns no panels is an ordinary application
 		// window -- the settings and welcome configs. Those are the shell's own

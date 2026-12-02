@@ -253,6 +253,10 @@ class DesktopEntryManager: public QObject {
 	Q_OBJECT;
 
 public:
+	using NativeAppProvider = QList<ParsedDesktopEntryData> (*)();
+	static void setNativeAppProvider(NativeAppProvider provider);
+	static void notifyNativeAppsChanged();
+
 	void scanDesktopEntries();
 
 	[[nodiscard]] DesktopEntry* byId(const QString& id);
@@ -280,6 +284,9 @@ private:
 	DesktopEntryMonitor* monitor = nullptr;
 	bool scanInProgress = false;
 	bool scanQueued = false;
+
+	static NativeAppProvider nativeAppProvider;
+	static DesktopEntryManager* activeInstance;
 
 	friend class DesktopEntryScanner;
 };

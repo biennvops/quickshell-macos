@@ -170,9 +170,3 @@ if [ "$built" = 0 ]; then
     echo "qs-make-app: no such app '$want' (have: Files, Settings)" >&2
     exit 1
 fi
-
-# The launcher does not use Spotlight -- it finds apps through XDG desktop
-# entries, which qs-index-apps generates from the Applications folders. Without
-# this the apps are launchable from Spotlight but invisible to the shell's own
-# search, which is the one actually bound to a key here.
-"$HERE/qs-index-apps" >/dev/null 2>&1 || true

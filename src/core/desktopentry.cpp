@@ -346,6 +346,9 @@ void DesktopAction::execute() const {
 	DesktopEntry::doExec(this->bCommand.value(), this->entry->bWorkingDirectory.value());
 }
 
+DesktopEntryManager::NativeAppProvider DesktopEntryManager::nativeAppProvider = nullptr;
+DesktopEntryManager* DesktopEntryManager::activeInstance = nullptr;
+
 DesktopEntryScanner::DesktopEntryScanner(DesktopEntryManager* manager): manager(manager) {
 	this->setAutoDelete(true);
 }
@@ -353,6 +356,10 @@ DesktopEntryScanner::DesktopEntryScanner(DesktopEntryManager* manager): manager(
 void DesktopEntryScanner::run() {
 	const auto& desktopPaths = DesktopEntryManager::desktopPaths();
 	auto scanResults = QList<ParsedDesktopEntryData>();
+
+	if (DesktopEntryManager::nativeAppProvider != nullptr) {
+		scanResults.append(DesktopEntryManager::nativeAppProvider());
+	}
 
 	for (const auto& path: desktopPaths | std::views::reverse) {
 		auto file = QFileInfo(path);
@@ -398,12 +405,21 @@ void DesktopEntryScanner::scanDirectory(
 			auto content = QString::fromUtf8(file.readAll());
 
 			auto data = DesktopEntry::parseText(id, content);
+			// Ignore legacy qs-index-apps generated entries when a live native app provider is active
+			// so stale ~/.local/share/applications files cannot shadow or resurrect uninstalled apps.
+			if (DesktopEntryManager::nativeAppProvider != nullptr
+			    && data.entries.value(QStringLiteral("X-Generated-By")) == QLatin1String("qs-index-apps"))
+			{
+				continue;
+			}
 			entries.append(std::move(data));
 		}
 	}
 }
 
 DesktopEntryManager::DesktopEntryManager(): monitor(new DesktopEntryMonitor(this)) {
+	DesktopEntryManager::activeInstance = this;
+
 	QObject::connect(
 	    this->monitor,
 	    &DesktopEntryMonitor::desktopEntriesChanged,
@@ -412,6 +428,19 @@ DesktopEntryManager::DesktopEntryManager(): monitor(new DesktopEntryMonitor(this
 	);
 
 	DesktopEntryScanner(this).run();
+}
+
+void DesktopEntryManager::setNativeAppProvider(NativeAppProvider provider) {
+	DesktopEntryManager::nativeAppProvider = provider;
+	if (DesktopEntryManager::activeInstance != nullptr) {
+		DesktopEntryManager::activeInstance->scanDesktopEntries();
+	}
+}
+
+void DesktopEntryManager::notifyNativeAppsChanged() {
+	if (DesktopEntryManager::activeInstance != nullptr) {
+		DesktopEntryManager::activeInstance->scanDesktopEntries();
+	}
 }
 
 void DesktopEntryManager::scanDesktopEntries() {
