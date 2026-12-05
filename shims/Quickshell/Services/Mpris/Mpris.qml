@@ -173,6 +173,12 @@ Singleton {
         // not the speed, so a paused frame keeps the last known rate.
         player.__setRate(hasRate && p.playbackRate > 0 ? p.playbackRate : player.rate, hasRate);
 
+        if (Array.isArray(p.supportedCommands) && p.supportedCommands.length > 0) {
+            const hasCmd = id => p.supportedCommands.some(c => c && c.id === id && c.enabled !== false);
+            player.__setCommands(hasCmd(2), hasCmd(0), hasCmd(1), hasCmd(3));
+        } else if (changed) {
+            player.__setCommands(true, true, true, true);
+        }
 
         player.length = duration;
 

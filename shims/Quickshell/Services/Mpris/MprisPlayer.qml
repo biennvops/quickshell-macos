@@ -116,21 +116,33 @@ QtObject {
     // ---- methods ---------------------------------------------------------
 
     function play(): void {
-        root.__ctl.exec(["media-control", "play"]);
+        const cmd = (!root.__supportsPlay && root.__supportsToggle && !root.isPlaying)
+            ? "toggle-play-pause" : "play";
+        root.__ctl.exec(["media-control", cmd]);
         root.__optimistic(MprisPlaybackState.Playing);
     }
 
     function pause(): void {
-        root.__ctl.exec(["media-control", "pause"]);
+        const cmd = (!root.__supportsPause && root.__supportsToggle && root.isPlaying)
+            ? "toggle-play-pause" : "pause";
+        root.__ctl.exec(["media-control", cmd]);
         root.__optimistic(MprisPlaybackState.Paused);
     }
 
     function stop(): void {
-        root.__ctl.exec(["media-control", "stop"]);
+        const cmd = (!root.__supportsStop && root.__supportsPause) ? "pause" : "stop";
+        root.__ctl.exec(["media-control", cmd]);
         root.__optimistic(MprisPlaybackState.Paused);
     }
 
     function togglePlaying(): void {
+        if (!root.__supportsToggle) {
+            if (root.isPlaying)
+                root.pause();
+            else
+                root.play();
+            return;
+        }
         root.__ctl.exec(["media-control", "toggle-play-pause"]);
         root.__optimistic(root.isPlaying ? MprisPlaybackState.Paused : MprisPlaybackState.Playing);
     }
@@ -258,6 +270,18 @@ QtObject {
     // Set while the singleton mirrors a frame into loopState/shuffle/rate, so
     // reflecting reality is not mistaken for a request to change it.
     property bool __internalMode: false
+
+    property bool __supportsToggle: true
+    property bool __supportsPlay: true
+    property bool __supportsPause: true
+    property bool __supportsStop: true
+
+    function __setCommands(toggle: bool, play: bool, pause: bool, stop: bool): void {
+        root.__supportsToggle = toggle;
+        root.__supportsPlay = play;
+        root.__supportsPause = pause;
+        root.__supportsStop = stop;
+    }
 
     onLoopStateChanged: {
         if (root.__internalMode)
