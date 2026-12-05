@@ -76,6 +76,10 @@ bool IconImageProvider::exists(const QString& icon) {
 	// "does this icon exist?" test in a config would fail, sending it down to a
 	// generic placeholder even though the platform lookup can resolve the real
 	// application icon.
+	if (IconImageProvider::existsLookup != nullptr) {
+		return IconImageProvider::existsLookup(icon);
+	}
+
 	if (IconImageProvider::fallbackLookup != nullptr) {
 		return !IconImageProvider::fallbackLookup(icon, QSize(64, 64)).isNull();
 	}
@@ -84,9 +88,14 @@ bool IconImageProvider::exists(const QString& icon) {
 }
 
 IconImageProvider::FallbackLookup IconImageProvider::fallbackLookup = nullptr; // NOLINT
+IconImageProvider::ExistsLookup IconImageProvider::existsLookup = nullptr;     // NOLINT
 
 void IconImageProvider::setFallbackLookup(FallbackLookup lookup) {
 	IconImageProvider::fallbackLookup = lookup;
+}
+
+void IconImageProvider::setExistsLookup(ExistsLookup lookup) {
+	IconImageProvider::existsLookup = lookup;
 }
 
 QPixmap IconImageProvider::missingPixmap(const QSize& size) {

@@ -61,7 +61,7 @@ namespace qs::cocoa {
 
 namespace {
 
-constexpr int MAX_IMAGE_CACHE_ENTRIES = 512;
+constexpr int MAX_IMAGE_CACHE_ENTRIES = 192;
 
 QMutex& bundleCacheMutex() {
 	static QMutex m;
@@ -205,9 +205,12 @@ QString resolveBundlePath(const QString& name) {
 
 int canonicalPointSize2x(const QSize& requested) {
 	const int px = std::clamp(std::max(requested.width(), requested.height()), 16, 512);
-	if (px <= 36) return 32;  // renders 64x64
+	if (px <= 36) return 32;   // renders 64x64
+	if (px <= 96) return 48;   // renders 96x96
+	if (px <= 128) return 64;  // renders 128x128
+	if (px <= 192) return 96;  // renders 192x192
 	if (px <= 256) return 128; // renders 256x256
-	return 256;               // renders 512x512
+	return 256;                // renders 512x512
 }
 
 QImage imageFromCGImageSRGB(CGImageRef image) {

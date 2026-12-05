@@ -199,6 +199,7 @@ class CocoaPlugin: public QsEnginePlugin {
 		// macOS 26+ icon appearance on startup.
 		qs::cocoa::syncStartupAppIconSpec();
 		IconImageProvider::setFallbackLookup(&qs::cocoa::appIcon);
+		IconImageProvider::setExistsLookup(&qs::cocoa::appExists);
 		DesktopEntryManager::setNativeAppProvider(&qs::cocoa::collectLaunchServicesApps);
 		qs::cocoa::startAppIndexObserver();
 

@@ -30,6 +30,10 @@ public:
 	using FallbackLookup = QPixmap (*)(const QString& name, const QSize& size);
 	static void setFallbackLookup(FallbackLookup lookup);
 
+	using ExistsLookup = bool (*)(const QString& name);
+	static void setExistsLookup(ExistsLookup lookup);
+
 private:
 	static FallbackLookup fallbackLookup;
+	static ExistsLookup existsLookup;
 };
