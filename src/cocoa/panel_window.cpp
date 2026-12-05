@@ -294,6 +294,16 @@ void ensurePointerPoller() {
 	timer->setInterval(POINTER_POLL_MS);
 
 	QObject::connect(timer, &QTimer::timeout, [] {
+		auto& panels = pointerTrackedPanels();
+		auto anyVisible = false;
+		for (auto* panel: panels) {
+			if (panel->isVisibleDirect()) {
+				anyVisible = true;
+				break;
+			}
+		}
+		if (!anyVisible) return;
+
 		// A drag is not a hover. The move synthesised below carries no buttons, so
 		// one landing mid-drag reads as "the pointer moved with nothing pressed":
 		// Qt hands it to the DragHandler holding the gesture, which sees a button
@@ -318,7 +328,7 @@ void ensurePointerPoller() {
 		if (syncCaptureInertness()) return;
 
 		auto pointer = QCursor::pos();
-		for (auto* panel: pointerTrackedPanels()) {
+		for (auto* panel: panels) {
 			panel->updatePointerInside(pointer);
 		}
 	});
@@ -336,7 +346,14 @@ void CocoaPanelWindow::updatePointerInside(const QPoint& rawPointer) {
 
 	auto layer = this->currentLayer();
 	auto isBottom = (layer == PanelLayer::Bottom || layer == PanelLayer::Desktop);
-	auto occluded = isBottom && isDesktopOccludedAt(rawPointer);
+	auto occluded = false;
+	if (isBottom) {
+		auto geometry = this->window->geometry();
+		auto local = rawPointer - geometry.topLeft();
+		if (geometry.contains(rawPointer) && (!this->mHasMask || this->mMaskRegion.contains(local))) {
+			occluded = isDesktopOccludedAt(rawPointer);
+		}
+	}
 
 	auto inside = feedPointer(
 	    this->window,
@@ -468,6 +485,9 @@ void CocoaPanelWindow::setVisibleDirect(bool visible) {
 		{
 			this->mAnimationTimer.stop();
 			this->ProxyWindowBase::setVisibleDirect(false);
+			if (this->window != nullptr && this->window->handle() != nullptr) {
+				this->mReleaseTimer.start();
+			}
 			return;
 		}
 

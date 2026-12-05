@@ -151,7 +151,12 @@ void ProxyWindowBase::ensureQWindow() {
 	}
 
 	if (useOldWindow) return;
-	delete this->window;
+	if (this->window != nullptr) {
+		this->window->setPersistentSceneGraph(false);
+		this->window->setPersistentGraphics(false);
+		this->window->destroy();
+		delete this->window;
+	}
 	this->window = nullptr; // createQQuickWindow may indirectly reference this->window
 	this->window = this->createQQuickWindow();
 	this->window->setFormat(format);
@@ -175,7 +180,12 @@ void ProxyWindowBase::createWindow() {
 
 void ProxyWindowBase::deleteWindow(bool keepItemOwnership) {
 	if (this->window != nullptr) emit this->windowDestroyed();
-	if (auto* window = this->disownWindow(keepItemOwnership)) window->deleteLater();
+	if (auto* window = this->disownWindow(keepItemOwnership)) {
+		window->setPersistentSceneGraph(false);
+		window->setPersistentGraphics(false);
+		window->destroy();
+		window->deleteLater();
+	}
 }
 
 ProxiedWindow* ProxyWindowBase::disownWindow(bool keepItemOwnership) {

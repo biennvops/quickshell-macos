@@ -64,15 +64,9 @@ void updatePopupPointer(PopupPointer& state, const QPoint& rawPointer) {
 	qs::cocoa::feedPointer(window, rawPointer, state.inside, state.lastPointer);
 }
 
-void trackPopupPointer(QWindow* window) {
-	for (const auto& existing: popupPointers()) {
-		if (existing.window == window) return;
-	}
-
-	popupPointers().append(PopupPointer {.window = window});
-
+QTimer* popupPointerTimer() {
 	static QTimer* timer = nullptr;
-	if (timer != nullptr) return;
+	if (timer != nullptr) return timer;
 
 	timer = new QTimer(QCoreApplication::instance());
 	timer->setInterval(50); // POINTER_POLL_MS, as the panel poller uses.
@@ -85,6 +79,7 @@ void trackPopupPointer(QWindow* window) {
 
 		auto pointer = QCursor::pos();
 		auto& pointers = popupPointers();
+		auto anyVisible = false;
 
 		for (auto it = pointers.begin(); it != pointers.end();) {
 			if (it->window.isNull()) {
@@ -92,12 +87,50 @@ void trackPopupPointer(QWindow* window) {
 				continue;
 			}
 
+			if (it->window->isVisible()) anyVisible = true;
 			updatePopupPointer(*it, pointer);
 			++it;
 		}
+
+		if (!anyVisible) timer->stop();
 	});
 
-	timer->start();
+	return timer;
+}
+
+void syncPopupPointerTimer() {
+	auto& pointers = popupPointers();
+	auto anyVisible = false;
+
+	for (auto it = pointers.begin(); it != pointers.end();) {
+		if (it->window.isNull()) {
+			it = pointers.erase(it);
+			continue;
+		}
+		if (it->window->isVisible()) anyVisible = true;
+		++it;
+	}
+
+	auto* timer = popupPointerTimer();
+	if (anyVisible) {
+		if (!timer->isActive()) timer->start();
+	} else if (timer->isActive()) {
+		timer->stop();
+	}
+}
+
+void trackPopupPointer(QWindow* window) {
+	for (const auto& existing: popupPointers()) {
+		if (existing.window == window) {
+			syncPopupPointerTimer();
+			return;
+		}
+	}
+
+	popupPointers().append(PopupPointer {.window = window});
+	QObject::connect(window, &QWindow::visibleChanged, window, [] { syncPopupPointerTimer(); });
+	QObject::connect(window, &QObject::destroyed, window, [] { syncPopupPointerTimer(); });
+	syncPopupPointerTimer();
 }
 
 // Clears the native background of transparent popup windows.

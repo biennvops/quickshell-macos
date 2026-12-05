@@ -868,11 +868,24 @@ bool isDesktopOccludedAt(QPoint pointer) {
 	static QPoint lastPoint(-1, -1);
 	static bool lastResult = false;
 	static auto age = QElapsedTimer();
+	static bool observerInstalled = false;
+	static bool dirty = true;
 
-	if (age.isValid() && age.elapsed() < 50 && pointer == lastPoint) {
+	if (!observerInstalled) {
+		observerInstalled = true;
+		auto* wsNc = NSWorkspace.sharedWorkspace.notificationCenter;
+		auto invalidate = ^(NSNotification*) { dirty = true; };
+		[wsNc addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:nil usingBlock:invalidate];
+		[wsNc addObserverForName:NSWorkspaceDidDeactivateApplicationNotification object:nil queue:nil usingBlock:invalidate];
+		[wsNc addObserverForName:NSWorkspaceDidHideApplicationNotification object:nil queue:nil usingBlock:invalidate];
+		[wsNc addObserverForName:NSWorkspaceDidUnhideApplicationNotification object:nil queue:nil usingBlock:invalidate];
+	}
+
+	if (!dirty && age.isValid() && age.elapsed() < 250 && pointer == lastPoint) {
 		return lastResult;
 	}
 
+	dirty = false;
 	lastPoint = pointer;
 	age.start();
 
@@ -906,7 +919,8 @@ bool isDesktopOccludedAt(QPoint pointer) {
 		auto layerNum = static_cast<CFNumberRef>(CFDictionaryGetValue(info, kCGWindowLayer));
 		int layer = 0;
 		if (layerNum != nullptr) CFNumberGetValue(layerNum, kCFNumberIntType, &layer);
-		if (layer < -50) continue;
+		static const int cursorLevel = CGWindowLevelForKey(kCGCursorWindowLevelKey);
+		if (layer < -50 || layer >= cursorLevel) continue;
 
 		auto boundsDict = static_cast<CFDictionaryRef>(CFDictionaryGetValue(info, kCGWindowBounds));
 		CGRect bounds = CGRectZero;
