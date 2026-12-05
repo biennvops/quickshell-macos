@@ -144,6 +144,7 @@ QtObject {
     }
 
     function seek(offset: real): void {
+        root.__tick();
         root.__seekTo(root.position + offset);
     }
 
@@ -332,6 +333,7 @@ QtObject {
     // Assume a transport command took effect, so the UI flips immediately
     // rather than waiting for the next MediaRemote frame.
     function __optimistic(state: int): void {
+        root.__tick();
         root.__rebase(root.position);
         root.__setState(state);
     }

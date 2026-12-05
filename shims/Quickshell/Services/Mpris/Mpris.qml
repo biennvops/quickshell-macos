@@ -147,38 +147,15 @@ Singleton {
         const artist = p.artist ?? "";
         const bundleId = p.bundleIdentifier ?? "";
         const playing = p.playing === true;
+        const durationMicros = typeof p.durationMicros === "number" ? p.durationMicros : null;
+        const duration = durationMicros !== null ? durationMicros / 1000000 : (p.duration ?? 0);
         // Deliberately NOT media-control's `contentItemIdentifier`: Spotify
         // mints a fresh one on every play/pause frame, which would fire a
         // bogus trackChanged (and animate a track transition) each time the
         // user hits pause. Title+album+artist+duration is stable across
         // transport commands and still changes on a genuine track change.
-        const key = [bundleId, title, album, artist, Math.round(p.duration ?? 0)].join("|");
-
-        // List the player before announcing the track change, so a consumer
-        // watching `players.values[0]` is already connected when the signal
-        // fires - the same order upstream produces.
-        root.__present(true);
-
+        const key = [bundleId, title, album, artist, Math.round(duration)].join("|");
         const changed = key !== root.__trackKey;
-        if (changed) {
-            root.__trackKey = key;
-            player.trackChanged();
-        }
-
-        root.__lookupName(bundleId);
-        player.bundleId = bundleId;
-        player.identity = root.__names[bundleId] ?? root.__identityFor(bundleId);
-        player.desktopEntry = bundleId;
-        player.dbusName = "org.mpris.MediaPlayer2." + root.__identityFor(bundleId).toLowerCase().replace(/[^a-z0-9]/g, "");
-
-        player.trackTitle = title;
-        player.trackArtist = artist;
-        player.trackAlbum = album;
-        player.trackAlbumArtist = "";
-        // Artwork arrives as base64 on a separate fetch, not on the stream -- see
-        // artworkFetch below. Keep whatever is already on screen until the new
-        // file lands, so changing track does not blank the image for a moment.
-        player.uniqueId = root.__hash(key);
 
         // A key is only in the frame when MediaRemote knows the value, and
         // that is exactly when a control for it would tell the truth: Music
@@ -196,11 +173,59 @@ Singleton {
         // not the speed, so a paused frame keeps the last known rate.
         player.__setRate(hasRate && p.playbackRate > 0 ? p.playbackRate : player.rate, hasRate);
 
+
+        player.length = duration;
+
+        // elapsedTime is the position as of `timestamp` (the last transport
+        // event), not as of this frame, so a frame that arrives late -- or a
+        // startup `get` against a session that has been playing for minutes --
+        // is rebased to now before it becomes the interpolation origin.
+        // Prefer --micros fields: without them, media-control formats `timestamp`
+        // as whole-second ISO-8601, truncating 0..999 ms and biasing position early.
+        let elapsed = typeof p.elapsedTimeMicros === "number"
+            ? p.elapsedTimeMicros / 1000000
+            : (p.elapsedTime ?? 0);
+        const stamp = typeof p.timestampEpochMicros === "number"
+            ? p.timestampEpochMicros / 1000
+            : (typeof p.timestamp === "string" ? Date.parse(p.timestamp) : NaN);
+        const effectiveRate = hasRate ? Math.max(0, p.playbackRate) : player.rate;
+        if (playing && !isNaN(stamp))
+            elapsed += Math.max(0, (Date.now() - stamp) / 1000) * effectiveRate;
+        if (player.length > 0)
+            elapsed = Math.min(elapsed, player.length);
+        // Rebase length, position, and playback state before listing/announcing
+        // track changes so handlers that poll on trackChanged/trackTitle read
+        // the new track's position rather than the previous track's.
+        player.__rebase(elapsed);
+        player.__setPosition(elapsed);
+        player.__setState(playing ? MprisPlaybackState.Playing : MprisPlaybackState.Paused);
+
+        // List the player before announcing the track change, so a consumer
+        // watching `players.values[0]` is already connected when the signal
+        // fires - the same order upstream produces.
+        root.__present(true);
+
+        if (changed) {
+            root.__trackKey = key;
+            player.trackChanged();
+        }
+
+        root.__lookupName(bundleId);
+        player.bundleId = bundleId;
+        player.identity = root.__names[bundleId] ?? root.__identityFor(bundleId);
+        player.desktopEntry = bundleId;
+        player.dbusName = "org.mpris.MediaPlayer2." + root.__identityFor(bundleId).toLowerCase().replace(/[^a-z0-9]/g, "");
+
+        // Artwork arrives as base64 on a separate fetch, not on the stream -- see
+        // artworkFetch below. Keep whatever is already on screen until the new
+        // file lands, so changing track does not blank the image for a moment.
+        player.uniqueId = root.__hash(key);
+
         const metadata = {
             "xesam:title": title,
             "xesam:artist": artist.length > 0 ? [artist] : [],
             "xesam:album": album,
-            "mpris:length": Math.round((p.duration ?? 0) * 1000000),
+            "mpris:length": durationMicros !== null ? Math.round(durationMicros) : Math.round(duration * 1000000),
             "mpris:trackid": key,
             "mpris:artUrl": changed ? "" : player.trackArtUrl
         };
@@ -216,21 +241,10 @@ Singleton {
             metadata["mpris:x-playbackRate"] = p.playbackRate;
         player.metadata = metadata;
 
-        player.length = p.duration ?? 0;
-
-        // elapsedTime is the position as of `timestamp` (the last transport
-        // event), not as of this frame, so a frame that arrives late -- or a
-        // startup `get` against a session that has been playing for minutes --
-        // is rebased to now before it becomes the interpolation origin.
-        let elapsed = p.elapsedTime ?? 0;
-        const stamp = typeof p.timestamp === "string" ? Date.parse(p.timestamp) : NaN;
-        if (playing && !isNaN(stamp))
-            elapsed += Math.max(0, (Date.now() - stamp) / 1000) * player.rate;
-        if (player.length > 0)
-            elapsed = Math.min(elapsed, player.length);
-        player.__rebase(elapsed);
-        player.__setPosition(elapsed);
-        player.__setState(playing ? MprisPlaybackState.Playing : MprisPlaybackState.Paused);
+        player.trackTitle = title;
+        player.trackArtist = artist;
+        player.trackAlbum = album;
+        player.trackAlbumArtist = "";
 
         if (changed) {
             player.postTrackChanged();
@@ -310,7 +324,7 @@ Singleton {
     // 5 s; this does it with none.
     readonly property string __streamScript: `
 exec 3<&0
-media-control stream --no-diff --no-artwork --debounce=250 & STREAM=$!
+media-control stream --no-diff --no-artwork --debounce=250 --micros & STREAM=$!
 ( trap 'kill $CAT 2>/dev/null; exit' TERM; cat <&3 >/dev/null & CAT=$!; wait $CAT; kill $STREAM 2>/dev/null ) & SENTINEL=$!
 trap 'kill $STREAM $SENTINEL 2>/dev/null; exit 143' TERM INT HUP
 wait $STREAM
@@ -366,7 +380,7 @@ kill $SENTINEL 2>/dev/null
     // already playing.
     Process {
         running: true
-        command: ["media-control", "get", "--no-artwork"]
+        command: ["media-control", "get", "--no-artwork", "--micros"]
 
         stdout: StdioCollector {
             onStreamFinished: {
