@@ -193,7 +193,12 @@ struct DspEngine {
 	int bassGone = 0;
 	double bassT = -1.0;
 
+	std::vector<double> nsdfScratch;
+	std::vector<int> peaksScratch;
+
 	DspEngine() {
+		this->nsdfScratch.reserve(1026);
+		this->peaksScratch.reserve(256);
 		this->fft4096 = vDSP_create_fftsetup(12, kFFTRadix2); // 2^12 = 4096
 		this->fft2048 = vDSP_create_fftsetup(11, kFFTRadix2); // 2^11 = 2048
 		this->fft1024 = vDSP_create_fftsetup(10, kFFTRadix2); // 2^10 = 1024
@@ -379,7 +384,8 @@ struct DspEngine {
 		sq[0] = 0.0;
 		for (int i = 0; i < n; ++i) sq[i + 1] = sq[i] + static_cast<double>(y[i]) * y[i];
 
-		std::vector<double> nsdf(static_cast<size_t>(lmax + 2), 0.0);
+		auto& nsdf = this->nsdfScratch;
+		nsdf.assign(static_cast<size_t>(lmax + 2), 0.0);
 		for (int tau = 0; tau <= lmax + 1; ++tau) {
 			const double r = static_cast<double>(this->win4096[tau]) * rScale;
 			const double m = sq[n - tau] + (sq[n] - sq[tau]);
@@ -397,7 +403,8 @@ struct DspEngine {
 		const int start = std::max(firstNeg, lmin);
 		if (start >= lmax) return {0.0, 0.0};
 
-		std::vector<int> peaks;
+		auto& peaks = this->peaksScratch;
+		peaks.clear();
 		double best = -1e9;
 		for (int i = start; i < lmax; ++i) {
 			if (nsdf[i] > nsdf[i - 1] && nsdf[i] >= nsdf[i + 1] && nsdf[i] > 0.0) {
@@ -429,9 +436,10 @@ struct DspEngine {
 		std::array<double, kBands50> b50 {};
 		std::array<double, kBands24> b24 {};
 		QVariantMap analyzer {};
+		bool analyzerSilent = false;
 	};
 
-	FrameOut processHop(const float* hop, bool want50, bool want24, bool wantAnalyzer) {
+	FrameOut processHop(const float* hop, bool want50, bool want24, bool wantAnalyzer, bool skipSilentAnalyzer = false) {
 		std::memmove(this->buf.data(), this->buf.data() + kHop, (4096 - kHop) * sizeof(float));
 		std::memcpy(this->buf.data() + (4096 - kHop), hop, kHop * sizeof(float));
 		this->t += static_cast<double>(kHop) / kSampleRate;
@@ -450,7 +458,8 @@ struct DspEngine {
 				out.b50[i] = this->smooth50[i];
 			}
 			out.b24.fill(0.0);
-			if (wantAnalyzer) {
+			out.analyzerSilent = true;
+			if (wantAnalyzer && !skipSilentAnalyzer) {
 				QVariantList bList;
 				bList.reserve(kBands24);
 				for (int i = 0; i < kBands24; ++i) bList.append(0);
@@ -701,6 +710,7 @@ struct AudioTap::Impl {
 	std::array<double, kBands24> last24 {};
 	bool last50Zero = true;
 	bool last24Zero = true;
+	bool lastAnZero = false;
 
 	std::atomic<bool> shuttingDown {false};
 	std::atomic<int> generation {0};
@@ -813,6 +823,7 @@ struct AudioTap::Impl {
 			this->last24.fill(0.0);
 			this->last50Zero = true;
 			this->last24Zero = true;
+			this->lastAnZero = false;
 			constexpr size_t kRtScratchCap = 16384;
 			if (this->rtScratch.size() < kRtScratchCap) this->rtScratch.assign(kRtScratchCap, 0.0F);
 
@@ -1002,7 +1013,7 @@ struct AudioTap::Impl {
 			// Drain up to 8 hops per tick so we never build latency
 			while (processed < 8 && this->ring.pop(hop.data(), kHop)) {
 				++processed;
-				auto res = this->dsp.processHop(hop.data(), want50, want24, wantAn);
+				auto res = this->dsp.processHop(hop.data(), want50, want24, wantAn, this->lastAnZero);
 
 				QList<double> out50;
 				bool emit50 = false;
@@ -1038,7 +1049,8 @@ struct AudioTap::Impl {
 					}
 				}
 
-				const bool emitAn = wantAn && !res.analyzer.isEmpty();
+				const bool emitAn = wantAn && !res.analyzer.isEmpty() && !(res.analyzerSilent && this->lastAnZero);
+				if (wantAn) this->lastAnZero = res.analyzerSilent;
 				if (!emit50 && !emit24 && !emitAn) continue;
 
 				QVariantMap frame = std::move(res.analyzer);
