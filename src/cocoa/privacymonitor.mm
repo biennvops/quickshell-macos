@@ -76,8 +76,9 @@ public:
 	Privacy* q;
 	QLocalSocket* socket = nullptr;
 	QTimer* reconnectTimer = nullptr;
-	QTimer* pollTimer = nullptr;
 	QProcess* probeProcess = nullptr;
+	void* wsLaunchObserver = nullptr;
+	void* wsTermObserver = nullptr;
 
 	bool micLive = false;
 	bool cameraLive = false;
@@ -109,7 +110,7 @@ public:
 	void setupSocket() {
 		socket = new QLocalSocket(q);
 		reconnectTimer = new QTimer(q);
-		reconnectTimer->setInterval(2000);
+		reconnectTimer->setInterval(10000);
 
 		QObject::connect(socket, &QLocalSocket::readyRead, q, [this] {
 			while (socket->canReadLine()) {
@@ -125,6 +126,7 @@ public:
 		});
 
 		QObject::connect(socket, &QLocalSocket::disconnected, q, [this] {
+			reconnectTimer->setInterval(QFileInfo::exists(QString::fromUtf8(SOCKET_PATH)) ? 2000 : 10000);
 			if (!reconnectTimer->isActive()) {
 				reconnectTimer->start();
 			}
@@ -134,6 +136,7 @@ public:
 		});
 
 		QObject::connect(socket, &QLocalSocket::errorOccurred, q, [this](QLocalSocket::LocalSocketError) {
+			reconnectTimer->setInterval(QFileInfo::exists(QString::fromUtf8(SOCKET_PATH)) ? 2000 : 10000);
 			if (!reconnectTimer->isActive()) {
 				reconnectTimer->start();
 			}
@@ -141,11 +144,20 @@ public:
 
 		QObject::connect(reconnectTimer, &QTimer::timeout, q, [this] {
 			if (socket->state() == QLocalSocket::UnconnectedState) {
-				socket->connectToServer(QString::fromUtf8(SOCKET_PATH));
+				if (QFileInfo::exists(QString::fromUtf8(SOCKET_PATH))) {
+					reconnectTimer->setInterval(2000);
+					socket->connectToServer(QString::fromUtf8(SOCKET_PATH));
+				} else {
+					reconnectTimer->setInterval(10000);
+				}
 			}
 		});
 
-		socket->connectToServer(QString::fromUtf8(SOCKET_PATH));
+		if (QFileInfo::exists(QString::fromUtf8(SOCKET_PATH))) {
+			socket->connectToServer(QString::fromUtf8(SOCKET_PATH));
+		} else {
+			reconnectTimer->start();
+		}
 	}
 
 	void parseJson(const QByteArray& line, bool fromProbe) {
@@ -778,21 +790,41 @@ public:
 		checkAudioDevices();
 		checkScreenCapture();
 
-		// Screen capture fallback check (in-process NSWorkspace scan only; no CoreAudio/subprocess).
-		pollTimer = new QTimer(q);
-		pollTimer->setInterval(2000);
-		QObject::connect(pollTimer, &QTimer::timeout, q, [this] {
-			checkScreenCapture();
-		});
-		pollTimer->start();
+		// Event-driven screen capture app check via NSWorkspace notifications (no polling).
+		auto* wsNc = [[NSWorkspace sharedWorkspace] notificationCenter];
+		auto appBlock = ^(NSNotification*) {
+			QMetaObject::invokeMethod(
+			    QCoreApplication::instance(),
+			    [this, qPtr, aliveFlag]() {
+				    if (!qPtr || !aliveFlag->load(std::memory_order_acquire)) return;
+				    checkScreenCapture();
+			    },
+			    Qt::QueuedConnection
+			);
+		};
+		wsLaunchObserver = (void*)[[wsNc addObserverForName:NSWorkspaceDidLaunchApplicationNotification
+		                                             object:nil
+		                                              queue:nil
+		                                         usingBlock:appBlock] retain];
+		wsTermObserver = (void*)[[wsNc addObserverForName:NSWorkspaceDidTerminateApplicationNotification
+		                                           object:nil
+		                                            queue:nil
+		                                       usingBlock:appBlock] retain];
 	}
 
 	void tearDownInProcessFallback() {
 		alive->store(false, std::memory_order_release);
 
-		if (pollTimer) {
-			pollTimer->stop();
-			pollTimer = nullptr;
+		auto* wsNc = [[NSWorkspace sharedWorkspace] notificationCenter];
+		if (wsLaunchObserver != nullptr) {
+			[wsNc removeObserver:(id)wsLaunchObserver];
+			[(id)wsLaunchObserver release];
+			wsLaunchObserver = nullptr;
+		}
+		if (wsTermObserver != nullptr) {
+			[wsNc removeObserver:(id)wsTermObserver];
+			[(id)wsTermObserver release];
+			wsTermObserver = nullptr;
 		}
 		if (probeProcess) {
 			if (probeProcess->state() != QProcess::NotRunning) {

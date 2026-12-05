@@ -47,13 +47,34 @@ ColorProfile::ColorProfile(QObject* parent): QObject(parent) {
 	                object:nil
 	                 queue:[NSOperationQueue mainQueue]
 	            usingBlock:^(NSNotification* /*note*/) {
+		            this->mDisplayInfoCache.clear();
 		            this->poll();
 	            }];
 	this->mObserver = (void*)[observer retain];
 
-	// Background poll timer as fallback for external changes (e.g. System Settings)
+	id distObserver = [[NSDistributedNotificationCenter defaultCenter]
+	    addObserverForName:@"com.apple.ColorSync.DisplayDeviceProfilesNotification"
+	                object:nil
+	                 queue:[NSOperationQueue mainQueue]
+	            usingBlock:^(NSNotification* /*note*/) {
+		            this->mDisplayInfoCache.clear();
+		            this->poll();
+	            }];
+	this->mDistObserver = (void*)[distObserver retain];
+
+	id screenObserver = [[NSNotificationCenter defaultCenter]
+	    addObserverForName:NSApplicationDidChangeScreenParametersNotification
+	                object:nil
+	                 queue:[NSOperationQueue mainQueue]
+	            usingBlock:^(NSNotification* /*note*/) {
+		            this->mDisplayInfoCache.clear();
+		            this->poll();
+	            }];
+	this->mScreenObserver = (void*)[screenObserver retain];
+
+	// Background poll timer as low-frequency fallback for external preset changes
 	auto* timer = new QTimer(this);
-	timer->setInterval(2000);
+	timer->setInterval(15000);
 	connect(timer, &QTimer::timeout, this, &ColorProfile::poll);
 	timer->start();
 }
@@ -64,6 +85,18 @@ ColorProfile::~ColorProfile() {
 		[[NSNotificationCenter defaultCenter] removeObserver:observer];
 		[observer release];
 		this->mObserver = nullptr;
+	}
+	if (this->mDistObserver != nullptr) {
+		id distObserver = (id)this->mDistObserver;
+		[[NSDistributedNotificationCenter defaultCenter] removeObserver:distObserver];
+		[distObserver release];
+		this->mDistObserver = nullptr;
+	}
+	if (this->mScreenObserver != nullptr) {
+		id screenObserver = (id)this->mScreenObserver;
+		[[NSNotificationCenter defaultCenter] removeObserver:screenObserver];
+		[screenObserver release];
+		this->mScreenObserver = nullptr;
 	}
 	if (this->mCoreDisplay != nullptr) {
 		dlclose(this->mCoreDisplay);
@@ -138,22 +171,31 @@ void ColorProfile::poll() {
 
 		QVariantList newDisplays;
 		for (auto dId : displayIds) {
-			auto* dispUuid = CGDisplayCreateUUIDFromDisplayID(dId);
+			const auto key = static_cast<quint32>(dId);
+			auto cachedIt = this->mDisplayInfoCache.constFind(key);
 			QString uuidString;
-			QString dispName = QStringLiteral("Display");
-			if (dispUuid != nullptr) {
-				auto* uStr = CFUUIDCreateString(kCFAllocatorDefault, dispUuid);
-				if (uStr != nullptr) {
-					uuidString = QString::fromCFString(uStr);
-					CFRelease(uStr);
+			QString dispName;
+			if (cachedIt != this->mDisplayInfoCache.constEnd()) {
+				uuidString = cachedIt->uuid;
+				dispName = cachedIt->name;
+			} else {
+				dispName = QStringLiteral("Display");
+				auto* dispUuid = CGDisplayCreateUUIDFromDisplayID(dId);
+				if (dispUuid != nullptr) {
+					auto* uStr = CFUUIDCreateString(kCFAllocatorDefault, dispUuid);
+					if (uStr != nullptr) {
+						uuidString = QString::fromCFString(uStr);
+						CFRelease(uStr);
+					}
+					auto* devInfo = ColorSyncDeviceCopyDeviceInfo(kColorSyncDisplayDeviceClass, dispUuid);
+					if (devInfo != nullptr) {
+						auto* devDesc = static_cast<CFStringRef>(CFDictionaryGetValue(devInfo, kColorSyncDeviceDescription));
+						if (devDesc != nullptr) dispName = QString::fromCFString(devDesc);
+						CFRelease(devInfo);
+					}
+					CFRelease(dispUuid);
 				}
-				auto* devInfo = ColorSyncDeviceCopyDeviceInfo(kColorSyncDisplayDeviceClass, dispUuid);
-				if (devInfo != nullptr) {
-					auto* devDesc = static_cast<CFStringRef>(CFDictionaryGetValue(devInfo, kColorSyncDeviceDescription));
-					if (devDesc != nullptr) dispName = QString::fromCFString(devDesc);
-					CFRelease(devInfo);
-				}
-				CFRelease(dispUuid);
+				this->mDisplayInfoCache.insert(key, CachedDisplayInfo {.uuid = uuidString, .name = dispName});
 			}
 
 			QString curProf;

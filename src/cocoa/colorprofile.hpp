@@ -1,5 +1,6 @@
 #pragma once
 
+#include <qhash.h>
 #include <qlist.h>
 #include <qobject.h>
 #include <qqmlintegration.h>
@@ -11,6 +12,11 @@
 #import <CoreGraphics/CoreGraphics.h>
 
 namespace qs::cocoa {
+
+struct CachedDisplayInfo {
+	QString uuid;
+	QString name;
+};
 
 /// macOS display color profile and hardware reference preset control using ColorSync and CoreDisplay.
 class ColorProfile: public QObject {
@@ -63,6 +69,9 @@ private:
 	QVariantList mAvailableProfiles;
 	QVariantList mDisplays;
 	void* mObserver = nullptr;
+	void* mDistObserver = nullptr;
+	void* mScreenObserver = nullptr;
+	QHash<quint32, CachedDisplayInfo> mDisplayInfoCache;
 
 	void* mCoreDisplay = nullptr;
 	uint32_t (*mGetPresetCount)(CGDirectDisplayID) = nullptr;

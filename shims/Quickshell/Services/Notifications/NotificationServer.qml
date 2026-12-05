@@ -87,13 +87,30 @@ QtObject {
     // Auto-supervise qs-notify-bridge on macOS unless explicitly disabled.
     // The bridge replays Notification Center's store into this server and
     // exits when the shell process exits.
+    property int __bridgeCrashCount: 0
+    property double __bridgeStartedAt: 0
+
     readonly property Process bridgeProcess: Process {
         id: bridge
         running: Quickshell.env("QS_DISABLE_NOTIFY_BRIDGE") !== "1"
         command: ["qs-notify-bridge"]
-        onExited: {
-            if (Quickshell.env("QS_DISABLE_NOTIFY_BRIDGE") !== "1")
-                bridgeRestartTimer.restart();
+        onStarted: {
+            server.__bridgeStartedAt = Date.now();
+        }
+        onExited: (exitCode, exitStatus) => {
+            if (Quickshell.env("QS_DISABLE_NOTIFY_BRIDGE") === "1")
+                return;
+            // Exit 0: clean exit or another bridge already holds the lock.
+            // Exit 1: Full Disk Access missing (requires user grant + shell restart).
+            if (exitCode === 0 || exitCode === 1)
+                return;
+            if (Date.now() - server.__bridgeStartedAt > 10000)
+                server.__bridgeCrashCount = 0;
+            if (server.__bridgeCrashCount >= 5)
+                return;
+            server.__bridgeCrashCount++;
+            bridgeRestartTimer.interval = 2000 * Math.pow(2, Math.min(4, server.__bridgeCrashCount - 1));
+            bridgeRestartTimer.restart();
         }
     }
 

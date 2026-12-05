@@ -25,10 +25,20 @@ Brightness::Brightness(QObject* parent): QObject(parent) {
 
 	this->refresh();
 
-	auto* timer = new QTimer(this);
-	timer->setInterval(1000);
-	connect(timer, &QTimer::timeout, this, &Brightness::refresh);
-	timer->start();
+	this->mTimer.setInterval(1000);
+	connect(&this->mTimer, &QTimer::timeout, this, &Brightness::refresh);
+}
+
+void Brightness::setWatching(bool watching) {
+	if (watching == this->mWatching) return;
+	this->mWatching = watching;
+	if (watching) {
+		this->refresh();
+		this->mTimer.start();
+	} else {
+		this->mTimer.stop();
+	}
+	emit this->watchingChanged();
 }
 
 Brightness::~Brightness() {
@@ -62,10 +72,12 @@ void Brightness::setBrightness(float val) {
 }
 
 void Brightness::increment(float step) {
+	this->refresh();
 	this->setBrightness(std::min(1.0F, this->mBrightness + step));
 }
 
 void Brightness::decrement(float step) {
+	this->refresh();
 	this->setBrightness(std::max(0.0F, this->mBrightness - step));
 }
 
